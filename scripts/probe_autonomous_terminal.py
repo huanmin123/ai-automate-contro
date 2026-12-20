@@ -16,6 +16,7 @@ import probe_account_agent as live
 import probe_terminal_loop as loop
 from ai_automate_contro.ai.langgraph_tools import _json_safe_tool_payload
 from ai_automate_contro.ai.context_budget import ContextBudget
+from ai_automate_contro.ai.run_turn import current_turn
 from ai_automate_contro.debug.fill_binding import _check_path
 
 terminal = loop.ae.terminal
@@ -72,6 +73,7 @@ class Trial:
         self.workspace = self.original = self.failure_dir = None
         self.trace, self.pages, self.entered = [], [], []
         self.review_failed = False
+        self.expected_reference = None
         self.inspected = self.fixed = self.resolved = False
 
     def allow_failure_artifact(self, args):
@@ -176,6 +178,9 @@ class Trial:
 
     def invoke(self, name, handler, /, **args):
         self.allowed(name, args)
+        if self.expected_reference is not None:
+            require(self.expected_reference == (name, args.get("plan_path")), "reference dispatch mismatch")
+            self.expected_reference = None
         if name == "run_plan":
             self.verify_review()
             safe_plan(loop.read(self.path), self.url)
@@ -226,6 +231,7 @@ class Transport(live.AccountTransport):
         self.remaining = 48
         self.responses = 0
         self.expected = None
+        self.reference = None
 
     def check_body(self, body):
         expected, self.expected = self.expected, None
@@ -269,6 +275,20 @@ class Transport(live.AccountTransport):
                 if names == ["update_work_plan"] and not self.trial.entered and identifier.strip():
                     return
                 raise
+            # A rejected batch can reach the next request without invoking a tool.
+            self.trial.expected_reference = None
+            value = args.get("plan_path") if isinstance(args, dict) else None
+            if isinstance(value, dict):
+                tools = json.loads(request.content)["tools"]
+                spec = next(t["function"] for t in tools if t["function"]["name"] == names[0])
+                variants = spec["parameters"]["properties"].get("plan_path", {}).get("anyOf", [])
+                ref = self.reference
+                require(ref is not None and value == {"ref": ref.token}
+                        and any(v.get("properties", {}).get("ref", {}).get("enum") == [ref.token]
+                                for v in variants), "unoffered plan reference")
+                args = dict(args, plan_path=ref.path)
+                self.trial.expected_reference = (names[0], ref.path)
+                save(self.trial.root, f"reference-{self.responses:02}", dict(ref=ref.token, plan_path=ref.path))
             self.trial.allowed(names[0], args)
 
 
@@ -293,6 +313,7 @@ def session(trial, transport):
         result = estimate(budget, system, tools, messages)
         caller = sys._getframe(1)
         if caller.f_globals is vars(terminal) and caller.f_code.co_name == "prepare_model":
+            transport.reference = current_turn.get().plan_reference
             transport.expected = ([_convert_message_to_dict(m) for m in [system, *messages]],
                                   [live.convert_to_openai_tool(t) for t in tools])
         return result

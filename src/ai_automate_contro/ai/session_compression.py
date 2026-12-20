@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import warnings
 from dataclasses import dataclass
 from datetime import datetime
@@ -43,6 +42,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from ai_automate_contro.ai.compression_recovery import RECOVERY_KEY, Recovery, collect_recovery
 from ai_automate_contro.ai.context_budget import ContextBudget
 from ai_automate_contro.ai.prompts.session_compression import SUMMARY_PROMPT
+from ai_automate_contro.ai.session_paths import sanitize_thread_id, session_root
 from ai_automate_contro.ai.terminal_message_utils import message_content_to_text
 
 
@@ -222,10 +222,6 @@ def make_thread_id(prefix: str = "session") -> str:
     return f"{prefix}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
 
 
-def session_root(project_root: Path, thread_id: str) -> Path:
-    return project_root / ".keygen" / "ai-terminal-sessions" / sanitize_thread_id(thread_id)
-
-
 def archive_messages(
     project_root: Path,
     thread_id: str,
@@ -292,12 +288,6 @@ def compression_summary_message(archive: CompressionArchive, recovery: Recovery)
 
 def count_ai_terminal_tokens(messages: list[BaseMessage]) -> int:
     return int(count_tokens_approximately(messages))
-
-
-def sanitize_thread_id(value: str) -> str:
-    sanitized = re.sub(r"[^A-Za-z0-9_.-]+", "-", value.strip())
-    sanitized = sanitized.strip(".-")
-    return sanitized or "default"
 
 
 def redact_image_data_urls(value: Any) -> Any:

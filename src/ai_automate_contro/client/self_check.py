@@ -56,6 +56,11 @@ async def _check_transcript_follow() -> dict[str, Any]:
         composer.move_cursor((0, 1))
         await pilot.pause()
         checks["expanded"] = row.region.height == 4
+        await pilot.press("f1", "pagedown")
+        await pilot.pause(0.25)
+        checks["shortcut_scroll"] = app.screen.query_one("VerticalScroll").scroll_y > 0
+        await pilot.press("escape")
+        checks["shortcut_draft"] = composer.has_focus and composer.cursor_location == (0, 1)
         await app._add_message("历史\n" * 40, role="user")
         await pilot.pause()
         checks["following"] = transcript.max_scroll_y > 3 and transcript.is_vertical_scroll_end
@@ -114,6 +119,11 @@ async def _check_compact_layout() -> dict[str, Any]:
         )
         app.query_one(Composer).clear()
         await pilot.pause()
+        first_update = ClientEvent("work_plan_updated", data={"items": [
+            {"title": "原始步骤", "status": "in_progress"},
+        ]})
+        await app._handle_client_event(first_update)
+        await app._handle_client_event(first_update)
         summary, title, note = "摘" * 160, "题" * 120, "注" * 180
         items = [{"title": f"步骤{i}"} for i in range(11)]
         items.append({"title": title, "note": note, "status": "in_progress"})
@@ -140,6 +150,7 @@ async def _check_compact_layout() -> dict[str, Any]:
         }
         await app._handle_local_command("/plan")
         reply = app.query_one(MetaBlock).text
+        checks["progress_export"] = _format_transcript_markdown(app._transcript_records).count("原始步骤") == 2
         checks["full_goal"] = all(
             value in reply for value in [goal["objective"], goal["blocker"], *goal["constraints"], *goal["acceptance"]]
         )
@@ -155,15 +166,26 @@ async def _check_compact_layout() -> dict[str, Any]:
             and "service-name" not in status and "thread-id" not in status
         )
         await pilot.pause()
-        before_queue = transcript.region.height
+        input_panel = app.query_one("#input_panel")
+        before_queue = input_panel.region.height
         app._queue.extend(["第一条" * 30, "第二条", "第三条"])
         app._sync_queue_panel()
         await pilot.pause()
-        checks["queue"] = transcript.region.height == before_queue - 1 and len(app._queue) == 3
+        checks["queue"] = (
+            input_panel.region.height == before_queue + 1
+            and app.query_one(PendingQueuePanel).region.height == 1 and len(app._queue) == 3
+        )
         turn = TurnSummary(message="无正文")
         turn.tools_done.append("inspect_web_page")
         await app._emit_turn_summary(turn)
         checks["fallback"] = any("inspect_web_page" in block.text for block in app.query(".summary"))
+        await app._handle_client_event(first_update)
+        await app._handle_client_event(ClientEvent("tool_finished", title="read", text="ok"))
+        await app._handle_client_event(first_update)
+        checks["progress_boundary"] = len(app.query(".work-progress")) == 3
+        await app._clear_transcript()
+        await app._handle_client_event(first_update)
+        checks["progress_reset"] = len(app.query(".work-progress")) == 1
     return {"name": "textual_client_compact_layout", "passed": all(checks.values()), "detail": checks}
 
 
@@ -224,6 +246,9 @@ async def _check_work_plan_snapshots(*, refresh: bool) -> dict[str, Any]:
 
 async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]:
     from ai_automate_contro.client.approval_self_check import check_approval_choices
+    from ai_automate_contro.client.copy_self_check import check_copy
+    from ai_automate_contro.client.queue_self_check import check_queue
+    from ai_automate_contro.client.markdown_self_check import check_markdown
     from ai_automate_contro.client.image_self_check import check_images
     from ai_automate_contro.client.path_self_check import check_paths
     from ai_automate_contro.client.session_self_check import check_sessions
@@ -237,6 +262,9 @@ async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]
 
     presentation = await check_presentation()
     approval_choices = await check_approval_choices()
+    copy_check = await check_copy()
+    queue_check = await check_queue()
+    markdown_check = await check_markdown()
     images_result = await check_images()
     paths_result = await check_paths()
     sessions_result = await check_sessions()
@@ -416,6 +444,7 @@ async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]
             and paste["passed"] and search["passed"]
             and all(result["passed"] for result in (
                 images_result, paths_result, sessions_result, stream_result, tools_result,
+                copy_check, queue_check, markdown_check,
             ))
             and plan_events["passed"]
             and plan_refresh["passed"]
@@ -515,6 +544,9 @@ async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]
             input_interactions,
             window,
             paste,
+            copy_check,
+            queue_check,
+            markdown_check,
             images_result,
             paths_result,
             sessions_result,
@@ -758,6 +790,30 @@ async def _check_transcript_transitions() -> dict[str, Any]:
         await pilot.pause()
         checks["collapse"] = group.region.height == 1 and group.has_class("tool-failed")
 
+        done = ClientEvent("tool_finished", title="read_project_file_slice", text="lines=2 path=a.md")
+        start = ClientEvent("tool_started", title=done.title)
+        error = ClientEvent("error", text="Request timed out.")
+        failure = ClientEvent("tool_finished", title=done.title, text="失败原因", data={"ok": False})
+        for case, events, visible in (
+            ("success", [start, done, start, done], False),
+            ("error", [error], False),
+            ("mixed", [done, error], True),
+            ("failure", [failure], True),
+            ("unfinished", [start, start, done], True),
+        ):
+            await app._clear_transcript()
+            app._active_summary = TurnSummary(case)
+            for event in events:
+                await app._handle_client_event(event)
+            await app._emit_turn_summary(app._active_summary)
+            app._active_summary = None
+            checks[f"summary_{case}"] = (
+                bool(app.query(".summary")) == visible
+                and sum(role == "summary" for role, _ in app._transcript_records) == 1
+                and (error not in events or "Request timed out." in app.query_one(".error", MessageBlock).text)
+            )
+        app._mark_active_tools_interrupted()
+        await app._clear_transcript()
         await app._add_message("历史\n" * 40, role="user")
         app._work_plan.update_plan([{"title": f"步骤{i}" * 10} for i in range(12)])
         await pilot.pause()
@@ -1660,7 +1716,13 @@ async def _check_textual_context_status() -> dict[str, Any]:
             await pilot.press("enter")
             await pilot.pause()
             cold = next((m.text for m in app.query(MessageBlock) if "状态：" in m.text), "")
-            stayed_cold = backend._terminal is None
+            command_cold = not backend._preload_started
+            composer.text = "普通草稿"
+            await pilot.pause()
+            stayed_cold = (
+                command_cold and backend._preload_started and backend._terminal is None
+                and not (root / ".keygen" / "ai-terminal-checkpoints.sqlite").exists()
+            )
             snapshot = await backend.status_snapshot()
             window = dict(model_context_token_limit=128000, max_output_tokens=4096, reasoning_effort=None,
                           last_request=dict(total_tokens=5180, system_tokens=10, tool_tokens=20,
@@ -2122,6 +2184,7 @@ async def _check_ai_terminal_backend_interrupt_forks_stuck_worker(project_root: 
         assistant_messages = [event.text for event in intervention_events if event.kind == "assistant_delta"]
         passed = (
             interrupt_event.kind == "interrupted"
+            and interrupt_event.text == "已中断当前 AI 回复。"
             and created_threads[:2] == ["self-check", "self-check-intervention-1"]
             and backend.thread_id == "self-check-intervention-1"
             and fork_seeded

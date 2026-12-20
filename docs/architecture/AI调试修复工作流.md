@@ -209,3 +209,17 @@ AI 不应直接修复：
 - `output/debug/<run>/report.md`
 - 必要时产生 `output/debug/<run>/patch.diff`
 - 原始 plan 的一次验证运行输出
+
+
+## 副本产物读取
+
+读取调试副本的产物时，直接将同一工作区成功的 `run_debug_plan` 返回的 `result.plan_path` 传给 `read_output_artifact`。路径已包含副本入口，`relative_path` 相对于副本的 `output/`。没有入口证据时先通过 `validate_debug_plan` 核对。
+
+LangChain 读取工具遇到 `FileNotFoundError`，且请求以 `injected-plan/injected-plan/plan.json` 结尾、该入口不存在时，保留原错误并附加 `next_action`。模型可据此核对后重试读取。工具不改写路径、不代读其他包、不重跑。真实存在的同名入口、未带文件名的目录沿用原解析。
+
+
+## 失败修复引导
+
+明确停令和未决核实优先。仅诊断时不改计划。获准修复失败计划时，按原入口和失败输出目录准备工作区，沿用返回的根目录。核对候选所指现场，授权后只改副本，校验通过且允许复验才运行。证据充分时无需为了取证重跑。原件仍需补丁审批。
+
+显式指定失败运行时，`prepare_failure_debug_workspace.output_dir` 复用 `analyze_latest_run_failure` 返回的完整绝对目录。`read_output_artifact.relative_path` 才是产物相对路径。省略目录仍按原规则选择。

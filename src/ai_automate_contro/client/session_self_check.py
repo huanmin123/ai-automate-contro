@@ -8,6 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from textual.widgets import Input
+
 from ai_automate_contro.client.backend import AITerminalBackend, FakeAgentBackend
 from ai_automate_contro.client.events import ClientEvent
 from ai_automate_contro.client.session_panel import SessionPanel
@@ -51,6 +53,7 @@ async def check_sessions() -> dict[str, Any]:
                     i, f"session-{i}", "001", "2026-01-01", 1, 2, 0, f"问题{i}", f"Answer{i}", {},
                 ) for i in range(24)
             ]
+            self.rows[1] = replace(self.rows[1], thread_id="订单 核对")
 
         async def list_sessions(self):
             await self.gate.wait()
@@ -80,6 +83,19 @@ async def check_sessions() -> dict[str, Any]:
         await pilot.press("pagedown")
         checks["paging"] = panel.options.highlighted > 0
         await pilot.press("a", "n", "s", "w", "e", "r", "2", "3")
+        checks["reply_excluded"] = not panel.matches
+        field = panel.query_one(Input)
+        field.value = "问题23"
+        await pilot.pause()
+        checks["question_excluded"] = not panel.matches
+        field.value = "单 核"
+        await pilot.pause()
+        checks["chinese_name"] = panel.matches == ["订单 核对"] and "Answer1" in str(panel.usage.content)
+        field.value = ""
+        await pilot.pause()
+        checks["reset_order"] = panel.matches == [row.thread_id for row in backend.rows]
+        field.value = "  SiOn-23  "
+        await pilot.pause()
         checks["filter"] = panel.matches == ["session-23"]
         backend.rows.reverse()
         await pilot.press("enter")

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 
-from rich.markdown import Markdown
 from textual.content import Content
 from textual.css.styles import RulesMap
 from textual.strip import Strip
@@ -12,8 +12,18 @@ from textual.style import Style
 from textual.visual import RenderOptions, RichVisual, Visual
 from textual.widget import Widget
 
+if TYPE_CHECKING:
+    from ai_automate_contro.client.assistant_markdown import Markdown
+
 
 _FENCE = re.compile(r" {0,3}(\x60{3,}|~{3,})(.*)")
+
+
+def render_markdown(text: str) -> Markdown:
+    # The welcome screen and the plain streaming tail need no Markdown parser.
+    from ai_automate_contro.client.assistant_markdown import Markdown
+
+    return Markdown(text, hyperlinks=False)
 
 
 class StreamPreview(Visual):
@@ -50,6 +60,8 @@ class StreamPreview(Visual):
                     self._fence = marker
                 elif marker.startswith(self._fence) and not suffix.strip():
                     self._fence = ""
+                    # A closing fence ends the block even without a blank line.
+                    self._committed = self._scanned
             elif not self._fence and not line.strip():
                 self._committed = self._scanned
 
@@ -64,7 +76,7 @@ class StreamPreview(Visual):
         if self._painted < self._committed:
             body = self._source[self._painted:self._committed].rstrip("\r\n")
             if body:
-                paragraph = RichVisual(self._owner, Markdown(body, hyperlinks=False))
+                paragraph = RichVisual(self._owner, render_markdown(body))
                 self._stable.extend(Visual.to_strips(self._owner, paragraph, width, None, style))
                 self._stable.append(Strip.blank(width, style.rich_style))
             self._painted = self._committed

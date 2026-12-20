@@ -260,7 +260,11 @@ class ListOutputArtifactsArgs(ToolArgsModel):
 
 
 class ReadOutputArtifactArgs(ToolArgsModel):
-    plan_path: str = Field(..., description="plan.json 路径或 plan 包目录。")
+    plan_path: str = Field(
+        ...,
+        description="plan.json 路径或 plan 包目录。读调试副本产物时直接复用同一工作区成功的 "
+        "run_debug_plan 返回的 result.plan_path，不再拼接 injected-plan 或 plan.json。",
+    )
     relative_path: str = Field(..., description="相对于 plan 包 output/ 目录的路径。")
     max_bytes: int = Field(default=64_000, description="返回字节上限；工具会限幅。")
 

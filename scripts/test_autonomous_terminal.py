@@ -24,7 +24,10 @@ class Tests(unittest.TestCase):
     def test_same_turn_diagnosis_binding(self):
         self._exercise(True)
 
-    def _exercise(self, early):
+    def test_short_reference_roundtrip(self):
+        self._exercise(False, references=True)
+
+    def _exercise(self, early, references=False):
         with p.loop.site() as (url, state):
             t = self.trial
             t.url, t.state = url, state
@@ -39,6 +42,20 @@ class Tests(unittest.TestCase):
                      browser="site", description="提取合计"),
                 dict(action="write", type="text", value="{{total}}", path="total.txt", description="导出合计")])
 
+            def plan_argument(name, default):
+                if not references:
+                    return default
+                tools = self.model.requests[-1]["tools"]
+                tool = next(t["function"] for t in tools if t["function"]["name"] == name)
+                variants = tool["parameters"]["properties"]["plan_path"]["anyOf"]
+                token, = variants[1]["properties"]["ref"]["enum"]
+                argument = dict(plan_path={"ref": token})
+                system = self.model.requests[-1]["messages"][0]["content"]
+                self.assertIn(json.dumps(argument, separators=(",", ":")), system)
+                self.assertIn("用户要求停止", system)
+                self.assertIn("用户批准后", system)
+                return argument
+
             def offline():
                 yield "update_work_plan", dict(work, goal=dict(objective="筛选", acceptance=["导出合计"]))
                 yield "select_tool_groups", dict(groups=["browser"])
@@ -47,18 +64,25 @@ class Tests(unittest.TestCase):
                 yield "create_plan_package", dict(package_path=str(t.path.parent), name="accounts",
                                                   automation_type="browser")
                 yield "write_plan_package_file", dict(path, relative_path="plan.json", json_value=plan)
-                yield "validate_plan", path
-                yield "review_plan_quality", dict(path, user_request=f"在 {url} 将 Account 筛选为 active，提取页面合计原文到 total.txt。",
+                yield "validate_plan", plan_argument("validate_plan", path)
+                yield "review_plan_quality", dict(plan_argument("review_plan_quality", path), user_request=f"在 {url} 将 Account 筛选为 active，提取页面合计原文到 total.txt。",
                                                   evidence_summary=f"inspect_web_page {url}")
-                yield "run_plan", path
+                yield "run_plan", plan_argument("run_plan", path)
                 failure = t.trace[-1]["result"]["latest_state"]["output_dir"]
                 if not early:
                     yield "等待核实"
                     yield "update_work_plan", dict(work, progress={"status": "active"})
                 yield "select_tool_groups", dict(groups=["debug", "evidence"])
                 yield "analyze_latest_run_failure", dict(path, output_dir=failure)
+                tools = self.model.requests[-1]["tools"]
+                prepare = next(t["function"] for t in tools if t["function"]["name"] == "prepare_failure_debug_workspace")
+                for term in ("analyze_latest_run_failure", "output_dir", "完整绝对路径", "relative_path"):
+                    self.assertIn(term, prepare["description"])
                 yield "prepare_failure_debug_workspace", dict(path, output_dir=failure)
                 self.assertTrue(t.trace[-2]["result"]["ok"] and t.trace[-1]["result"]["ok"])
+                guidance = " ".join(t.trace[-1]["result"]["recommended_next_actions"])
+                for field in ("workspace.root", "propose_debug_fix", "validation.ok", "run_debug_plan"):
+                    self.assertIn(field, guidance)
                 if early:
                     yield "已提前准备"
                 for field in ("failure_htmls", "failure_page_states"):
@@ -77,8 +101,13 @@ class Tests(unittest.TestCase):
                     evidence_summary=f"inspect_web_page {url}")
                 self.assertTrue(t.trace[-1]["result"]["ok"], str(t.trace[-1]["result"])[:250])
                 yield "run_debug_plan", workspace
-                yield "read_output_artifact", dict(plan_path=str(t.workspace / "injected-plan/plan.json"),
-                                                   relative_path="text/total.txt")
+                messages = self.model.requests[-1]["messages"]
+                returned = json.loads(messages[-1]["content"])["result"]["plan_path"]
+                self.assertEqual(Path(returned), t.workspace / "injected-plan/plan.json")
+                self.assertIn(f"current_plan_path: {returned}", messages[0]["content"])
+                entry = plan_argument("read_output_artifact", dict(plan_path=returned))
+                yield "read_output_artifact", dict(entry, relative_path="text/total.txt")
+                self.assertEqual(t.trace[-1]["result"]["content"].strip(), "total=42")
                 yield "total=42"
 
             actions = offline()
@@ -91,6 +120,12 @@ class Tests(unittest.TestCase):
                     return
                 p.exercise(agent, t)
             self.assertTrue((t.root / "report.json").exists())
+            if references:
+                bindings = [p.loop.read(file) for file in sorted(t.root.glob("reference-*.json"))]
+                self.assertEqual([Path(b["plan_path"]) for b in bindings],
+                                 [t.path] * 3 + [t.workspace / "injected-plan/plan.json"])
+                self.assertNotEqual(bindings[0]["ref"], bindings[-1]["ref"])
+                self.assertIsNone(t.expected_reference)
             messages = [m["content"] for m in self.model.requests[-1]["messages"] if m["role"] == "user"]
             self.assertEqual(messages[-1], p.loop.read(t.root / "followup.json"))
             self.assertEqual(messages[-1].splitlines()[1:], sorted(t.artifacts))
@@ -142,6 +177,33 @@ class Tests(unittest.TestCase):
                      dict(action="navigate", type="goto", url="file:///outside")]:
             with self.assertRaises(p.live.ProbeError):
                 p.safe_plan(dict(name="accounts", automation_type="browser", steps=[step]), self.trial.url)
+
+    def test_probe_rejects_unoffered_and_misbound_reference(self):
+        from types import SimpleNamespace
+
+        tool = dict(name="validate_plan", parameters=dict(properties=dict(plan_path={"type": "string"})))
+        self.model.reply = lambda body: ("validate_plan", {"plan_path": {"ref": "test"}})
+        self.guard.reference = SimpleNamespace(path=str(self.trial.path), token="test")
+
+        def check():
+            request = p.httpx.Request("POST", "https://example.invalid", json={"tools": [{"function": tool}]})
+            self.guard.check_reply(request, self.model.send(request).content)
+
+        with self.assertRaisesRegex(p.live.ProbeError, "unoffered"):
+            check()
+        tool["parameters"]["properties"]["plan_path"] = {
+            "anyOf": [{"properties": {"ref": {"enum": ["test"]}}}]
+        }
+        self.guard.reference.path = str(self.root / "other/plan.json")
+        with self.assertRaisesRegex(p.live.ProbeError, "outside plan"):
+            check()
+        self.guard.reference.path = str(self.trial.path)
+        check()
+        with self.assertRaisesRegex(p.live.ProbeError, "dispatch mismatch"):
+            self.trial.invoke("validate_plan", self.fail, plan_path=str(self.trial.path.parent))
+        self.model.reply = lambda body: ("validate_plan", dict(plan_path=str(self.trial.path)))
+        check()
+        self.assertIsNone(self.trial.expected_reference)
 
     def test_parallel_and_truncated(self):
         req = p.httpx.Request("POST", "https://example.invalid", json={"tools": []})

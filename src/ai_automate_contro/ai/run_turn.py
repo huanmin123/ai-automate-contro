@@ -188,6 +188,8 @@ class RunTurn:
         self.business_calls = 0
         self.argument_failures = 0
         self.pending_plan_check = False
+        self.plan_reference = None
+        self.plan_offer = None
         self.successes = []
 
     def cancelled(self):

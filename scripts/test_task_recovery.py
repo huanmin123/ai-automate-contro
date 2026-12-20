@@ -6,6 +6,7 @@ import unittest
 
 import test_acceptance_guard as guard
 from test_terminal_requests import REVIEW_AND_RUN
+from ai_automate_contro.ai.image_attachments import ImageAttachment
 from ai_automate_contro.ai.run_recovery import RunJournal, latest_for_source
 from ai_automate_contro.debug.workspace_lifecycle import create_debug_workspace
 
@@ -135,9 +136,12 @@ class TaskRecovery(unittest.TestCase):
         self.assertIn("待审批", self.command(agent, "/resume --task another", error=True))
         self.assertEqual(agent._current_interrupts(), interrupts)
         self.command(agent, "/resume another")
-        agent._pending_attachments.append(object())
+        image = self.root / "pending.png"
+        attachment = ImageAttachment(str(image), image, image.name, "image/png", 128)
+        agent._pending_attachments.append(attachment)
         self.assertIn("待发附件", self.command(agent, "/resume --task another", error=True))
         self.assertTrue(agent._pending_attachments)
+        self.assertIs(agent._pending_attachments[0], attachment)
         self.assertEqual(agent.thread_id, "another")
 
     def test_no_active_goal(self):

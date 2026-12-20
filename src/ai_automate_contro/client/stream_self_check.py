@@ -11,7 +11,6 @@ from textual.visual import RichVisual
 from ai_automate_contro.client.backend import FakeAgentBackend
 from ai_automate_contro.client.events import ClientEvent
 from ai_automate_contro.client.textual_app import AICTextualApp, MessageBlock
-from ai_automate_contro.client.transcript import PAGE_SIZE
 
 
 async def check_stream() -> dict[str, Any]:
@@ -29,7 +28,7 @@ async def check_stream() -> dict[str, Any]:
             await pilot.pause()
             return block
 
-        chunks = ["**已完成**\n\n- 第一", "项\n- 第二项\n\n~~", "~python\nprint(1)\n\n", "print(2)\n~~~\n\n结尾"]
+        chunks = ["**已完成**\n\n- 第一", "项\n- 第二项\n\n~~", "~python\nprint(1)\n\n", "print(2)\r\n~~", "~\r\n结尾"]
         await flush(chunks[0])
         checks["stable"] = "已完成" in screen() and "**已完成**" not in screen()
         await flush(chunks[1])
@@ -37,7 +36,9 @@ async def check_stream() -> dict[str, Any]:
         await flush(chunks[2])
         checks["open_fence"] = "~~~python" in screen() and "print(1)" in screen()
         await pilot.resize_terminal(40, 20)
-        block = await flush(chunks[3])
+        await flush(chunks[3])
+        checks["split_fence"] = "~~~python" in screen() and "print(2)" in screen()
+        block = await flush(chunks[4])
         checks["closed_fence"] = "~~~" not in screen() and all(screen().count(s) == 1 for s in ("print(1)", "print(2)", "结尾"))
         await app._handle_client_event(ClientEvent("assistant_done"))
         await pilot.pause()
@@ -68,7 +69,7 @@ async def check_stream() -> dict[str, Any]:
         await app._handle_client_event(ClientEvent("assistant_done"))
         await app._clear_transcript()
         cache = app._transcript.markdown
-        for index in range(5 * PAGE_SIZE):
+        for index in range(80):
             await app._add_message(f"历史 **{index}**", role="assistant")
         await pilot.pause(0.15)
         for _ in range(2):
@@ -77,7 +78,7 @@ async def check_stream() -> dict[str, Any]:
             app._transcript.scroll_end(animate=False)
             await pilot.pause(0.15)
         info = cache.cache_info()
-        checks["bounded_reuse"] = info.hits > 0 and info.currsize <= 4 * PAGE_SIZE
+        checks["bounded_reuse"] = info.hits > 0 and info.currsize == 64
         await app._clear_transcript()
         checks["released"] = cache.cache_info().currsize == 0
     return {

@@ -3,7 +3,6 @@ from __future__ import annotations
 from contextvars import ContextVar
 from typing import Any
 
-from ai_automate_contro.ai.tool_schemas import WorkGoalArgs, WorkProgressArgs
 from ai_automate_contro.plans.packages import resolve_plan_path
 
 
@@ -20,6 +19,8 @@ previous_work_goal: ContextVar[dict[str, Any] | None] = ContextVar("previous_wor
 def merge_work_goal(
     items: list[dict[str, Any]], goal: dict[str, Any] | None, progress: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
+    from ai_automate_contro.ai.tool_schemas import WorkGoalArgs, WorkProgressArgs
+
     if not items:
         if goal is not None or progress is not None:
             raise ValueError("空步骤用于清空计划，不能同时提交 goal 或 progress。")

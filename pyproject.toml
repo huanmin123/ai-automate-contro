@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 dependencies = [
   "playwright==1.59.0",
   "openai>=2.36.0,<3.0.0",
+  "httpx>=0.28.0,<1.0.0",
   "jsonschema==4.26.0",
   "langchain==1.2.18",
   "langgraph==1.1.10",
@@ -22,12 +23,13 @@ dependencies = [
   "openpyxl>=3.1.0,<4.0.0",
   "rich>=13.9.4,<16.0.0",
   "textual>=8.2.0,<9.0.0",
+  "pyperclip>=1.9.0,<2.0.0; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
 desktop = [
   "pyautogui>=0.9.54,<1.0.0",
-  "pyperclip>=1.9.0,<2.0.0",
+  "pyperclip>=1.9.0,<2.0.0; sys_platform != 'win32'",
   "mss>=10.0.0,<11.0.0",
   "opencv-python>=4.10.0,<5.0.0",
   "pywinauto>=0.6.8,<1.0.0; sys_platform == 'win32'",

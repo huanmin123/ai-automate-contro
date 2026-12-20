@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 from threading import Lock
@@ -94,7 +96,15 @@ class RunStateWriter:
             tmp_path = Path(tmp_file.name)
             tmp_file.write(serialized)
             tmp_file.flush()
-        tmp_path.replace(self.state_path)
+        # A Windows reader can briefly deny replacement. Retry publication only.
+        for delay in (0.01, 0.02, 0.04, 0.08, 0.16, None):
+            try:
+                tmp_path.replace(self.state_path)
+                return
+            except PermissionError as error:
+                if sys.platform != "win32" or getattr(error, "winerror", None) != 5 or delay is None:
+                    raise
+                time.sleep(delay)
 
 
 def _now() -> str:

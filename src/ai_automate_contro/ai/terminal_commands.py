@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 from ai_automate_contro.ai.image_attachments import (
+    ImageAttachment,
     attach_clipboard_images,
     attach_image_file,
     image_attachment_placeholder,
+    register_image_attachments,
 )
 from ai_automate_contro.ai.service import service_config_for_artifact
 from ai_automate_contro.ai.session_compression import (
@@ -181,13 +184,22 @@ class AITerminalCommandsMixin:
         """把图片文件加入下一条 AI 消息：/image <image-path>"""
         self._add_image_file(arg)
 
-    def attach_clipboard_images(self) -> list[str]:
+    def prepare_clipboard_images(self) -> Callable[[], list[str]]:
+        thread_id = self.thread_id
         attachments = attach_clipboard_images(
             self.project_root,
-            self.thread_id,
+            thread_id,
             pending_count=len(self._pending_attachments),
         )
-        self._pending_attachments.extend(attachments)
+
+        def register() -> list[str]:
+            if thread_id != self.thread_id:
+                return []
+            return self.register_clipboard_images(attachments)
+
+        return register
+
+    def register_clipboard_images(self, attachments: list[ImageAttachment]) -> list[str]:
+        placeholders = register_image_attachments(self._pending_attachments, attachments)
         self._pending_attachment_placeholder_required.extend(False for _ in attachments)
-        start = len(self._pending_attachments) - len(attachments) + 1
-        return [image_attachment_placeholder(index) for index in range(start, len(self._pending_attachments) + 1)]
+        return placeholders

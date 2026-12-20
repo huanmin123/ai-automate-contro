@@ -19,6 +19,7 @@ from ai_automate_contro.ai.plan_quality import (
     review_plan_quality_tool as review_plan_quality_direct,
 )
 from ai_automate_contro.plans.loader import load_plan
+from ai_automate_contro.support.paths import path_from_text
 from ai_automate_contro.ai.plan_tools import resolve_plan_path
 
 
@@ -146,6 +147,13 @@ def _make_tool_function(
                 "error": str(error),
                 "error_type": type(error).__name__,
             }
+            if (tool_name == "read_output_artifact" and isinstance(error, FileNotFoundError)
+                    and _missing_nested_debug_plan(kwargs["plan_path"])):
+                result["next_action"] = (
+                    "核对是否重复拼接了副本目录。直接复用同一工作区成功的 run_debug_plan 返回的 "
+                    "result.plan_path；缺少路径时先用 validate_debug_plan 确认 plan_path。"
+                    "仅重试 read_output_artifact，不要重跑计划。"
+                )
         if after_tool_call is not None:
             try:
                 after_tool_call(tool_name, kwargs, result)
@@ -155,6 +163,20 @@ def _make_tool_function(
 
     _tool.__name__ = tool_name
     return _tool
+
+
+def _missing_nested_debug_plan(plan_path: str) -> bool:
+    path = path_from_text(plan_path)
+    if path.parts[-3:] != ("injected-plan", "injected-plan", "plan.json"):
+        return False
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        # An inconclusive check must not replace the original artifact error.
+        return False
+    return False
 
 
 def _enforce_run_plan_quality_gate(

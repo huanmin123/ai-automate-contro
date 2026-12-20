@@ -14,16 +14,6 @@ from ai_automate_contro.app.command_helpers import (
 )
 from ai_automate_contro.app.errors import UserFacingError, format_error_for_terminal, print_cli_error
 from ai_automate_contro.app.parser import build_cplan_parser, build_parser
-from ai_automate_contro.debug.failure_prepare import (
-    CPLAN_DEBUG_NEXT_ACTIONS,
-    prepare_failure_debug_workspace,
-)
-from ai_automate_contro.debug.workspace import (
-    apply_debug_patch,
-    create_debug_workspace,
-    generate_debug_patch,
-    inject_debug_steps,
-)
 from ai_automate_contro.plans.packages import (
     create_plan_package,
     find_latest_run_output,
@@ -528,6 +518,15 @@ def _run_cplan_schedule_command(project_root: Path, args: object) -> int | None:
         result = schedule_manager.set_schedule_enabled(project_root, getattr(args, "id"), False)
         print(f"已禁用 schedule：{result['schedule']['id']}")
         return 0
+    if schedule_command == "resolve":
+        result = schedule_manager.resolve_schedule(
+            project_root, args.id, run_id=args.run_id, evidence=args.evidence,
+        )
+        if args.json:
+            print_json(result)
+        else:
+            print(f"已记录核实依据，未补跑：{result['id']}，运行标识 {args.run_id}")
+        return 0
     if schedule_command == "run-now":
         result = schedule_manager.run_schedule_now(project_root, getattr(args, "id"))
         if bool(getattr(args, "json", False)):
@@ -548,13 +547,20 @@ def _run_cplan_schedule_command(project_root: Path, args: object) -> int | None:
         elif bool(getattr(args, "once", False)):
             ran = result.get("last_result", {}).get("ran", [])
             print(f"schedule daemon 扫描完成：运行 {len(ran)} 个 schedule")
+            for item in result["last_result"]["results"]:
+                if item.get("reason") == "unresolved":
+                    print(f"{item['id']}：{item['error']}")
         return 0 if result.get("ok") else 1
     return None
 
 
 def _print_schedule_list(result: dict[str, object]) -> None:
     schedules = result.get("schedules", [])
-    if not schedules:
+    pending = result.get("pending", [])
+    for item in pending:
+        status = "执行中" if item["active"] else "待核实"
+        print(f"{status} {item['id']} | run_id={item['run_id']} | started={item['last_started_at']}")
+    if not schedules and not pending:
         print("暂无 schedule。")
         return
     for index, schedule in enumerate(schedules, start=1):
@@ -644,10 +650,14 @@ def _run_cplan_plan_command(project_root: Path, args: object) -> int | None:
         print(f"计划运行结果 {plan_result.status}：{plan_result.output_dir}")
         return 0 if plan_result.status == "passed" else 1
     if command == "debug-create":
+        from ai_automate_contro.debug.workspace import create_debug_workspace
+
         workspace = create_debug_workspace(getattr(args, "file"), project_root, name=getattr(args, "name", None))
         print(json.dumps(workspace.to_dict(), ensure_ascii=False, indent=2))
         return 0
     if command == "debug-prepare":
+        from ai_automate_contro.debug.failure_prepare import CPLAN_DEBUG_NEXT_ACTIONS, prepare_failure_debug_workspace
+
         result = prepare_failure_debug_workspace(
             project_root,
             getattr(args, "file"),
@@ -661,6 +671,8 @@ def _run_cplan_plan_command(project_root: Path, args: object) -> int | None:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     if command == "debug-inject":
+        from ai_automate_contro.debug.workspace import inject_debug_steps
+
         result = inject_debug_steps(
             getattr(args, "workspace"),
             presets=getattr(args, "preset"),
@@ -674,12 +686,16 @@ def _run_cplan_plan_command(project_root: Path, args: object) -> int | None:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
         return 0
     if command == "debug-patch":
+        from ai_automate_contro.debug.workspace import generate_debug_patch
+
         result = generate_debug_patch(getattr(args, "workspace"))
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
         if result.patch_path.exists():
             print(result.patch_path.read_text(encoding="utf-8"))
         return 0
     if command == "debug-apply":
+        from ai_automate_contro.debug.workspace import apply_debug_patch
+
         result = apply_debug_patch(getattr(args, "workspace"), yes=bool(getattr(args, "yes", False)))
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
         return 0

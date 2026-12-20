@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import platform
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.request import getproxies
 
 from langchain_openai import ChatOpenAI
 
@@ -68,7 +71,18 @@ def load_ai_terminal_config(project_root: Path, *, service_name: str = "default"
     return AITerminalConfig(service_name=service_name, service_config=service_config)
 
 
-def build_chat_model(service_config: dict[str, Any], *, service_name: str = "default") -> ChatOpenAI:
+def _close_async_client(client) -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(client.aclose())
+    else:
+        loop.create_task(client.aclose())
+
+
+def build_chat_model(
+    service_config: dict[str, Any], *, service_name: str = "default", clients: ExitStack | None = None,
+) -> ChatOpenAI:
     limits = ContextBudget.from_config(service_config)
     kwargs: dict[str, Any] = {
         "model": str(service_config["model"]),
@@ -87,6 +101,23 @@ def build_chat_model(service_config: dict[str, Any], *, service_name: str = "def
         kwargs["base_url"] = str(service_config["base_url"])
     if service_config.get("max_retries") is not None:
         kwargs["max_retries"] = int(service_config["max_retries"])
+    if clients is not None and not os.environ.get("OPENAI_PROXY") and getproxies().keys() & {"http", "https", "all"}:
+        # HTTPX otherwise reloads the same CA bundle for every proxy mount.
+        # Preserve its trust_env and proxy routing, including NO_PROXY.
+        import httpx
+        from openai import DefaultAsyncHttpxClient, DefaultHttpxClient
+
+        options = {
+            "verify": httpx.create_ssl_context(),
+            "base_url": kwargs.get("base_url") or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1",
+            "timeout": kwargs["timeout"],
+        }
+        # Match LangChain's proxy-aware default: HTTPX owns the transports.
+        kwargs["http_socket_options"] = ()
+        kwargs["http_client"] = clients.enter_context(DefaultHttpxClient(**options))
+        async_client = DefaultAsyncHttpxClient(**options)
+        clients.callback(_close_async_client, async_client)
+        kwargs["http_async_client"] = async_client
     return ChatOpenAI(**kwargs)
 
 

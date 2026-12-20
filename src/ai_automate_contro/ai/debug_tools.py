@@ -17,10 +17,10 @@ from ai_automate_contro.support.utils import dict_get
 
 
 AI_DEBUG_NEXT_ACTIONS = [
-    "先读取调试工作区 notes 和 injected-plan，再运行。",
-    "使用 run_debug_plan 运行调试工作区，带诊断信息复现问题。",
-    "检查 injected-plan 运行后产生的 output/debug 产物。",
-    "使用 patch_debug_workspace_json 做最小修改，然后重新校验和运行。",
+    "后续 workspace 使用本次返回的 workspace.root。先核对失败证据和副本，只有确需复现且获准才运行诊断。",
+    "支持候选时用 propose_debug_fix 预览，核对 analysis.output_dir 和失败步骤。获准后用 apply=true、run_after_apply=false 修复副本。",
+    "确认 applied 和 validation.ok 均为 true。其他修复用 patch_debug_workspace_json 最小修改并用 validate_debug_plan 校验。",
+    "校验通过且获准复验后单独调用 run_debug_plan，按副本 result.plan_path 读取其 output/ 下的产物。",
 ]
 
 

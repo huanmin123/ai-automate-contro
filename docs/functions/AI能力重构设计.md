@@ -64,7 +64,7 @@ AI 终端文本定位依赖 `ripgrep` 的 `rg` 命令。`grep_project_text` 和 
 当前工具清单以 `src/ai_automate_contro/ai/terminal_tool_registry.py` 的 `AI_TERMINAL_TOOL_SPECS` 和 `python .\main.py tool list` 输出为准，文档不维护完整静态列表。工具按职责分为：
 
 - plan 包发现、读取、创建、资源导入和受控写入。
-- 执行线取证、质量复查和运行门禁。
+- 执行线取证、质量复查和运行门禁。识别输出文件名时区分[计划定义与业务交付](../architecture/AI终端与交互式执行架构.md#质量复查中的计划定义文件)。
 - 运行状态、日志、事件、报告和输出产物读取。
 - 失败分析、debug workspace、修复候选、debug plan 验证和补丁生成。
 - schedule 管理、会话召回、渐进式文本读取和用户可见工作计划。
@@ -227,3 +227,6 @@ output/ai/
 - AI 终端可以通过结构化工具读取 plan、运行 plan、读取日志和输出产物。
 - 专项 AI 组件输出可被 schema 校验。
 - 所有专项 AI 调试产物都落在当前 plan 包 `output/ai/`。
+
+
+普通 AI 终端可以通过[计划短引用](../architecture/AI终端提示词与上下文策略.md#计划短引用)复用本轮工具确认的入口。

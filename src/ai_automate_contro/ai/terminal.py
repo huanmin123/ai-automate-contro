@@ -5,7 +5,7 @@ import sqlite3
 import threading
 import warnings
 import re
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
@@ -29,6 +29,7 @@ except Exception:
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 
+from ai_automate_contro.ai import plan_reference
 from ai_automate_contro.ai.image_attachments import (
     ImageAttachment,
     build_human_message_additional_kwargs,
@@ -124,6 +125,14 @@ class AITerminal(
         self.checkpoint_path = self.project_root / ".keygen" / "ai-terminal-checkpoints.sqlite"
         self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
         self._checkpoint_connection = sqlite3.connect(str(self.checkpoint_path), check_same_thread=False)
+        self._model_clients = ExitStack()
+        try:
+            self._initialize_agent()
+        except BaseException:
+            self._close_checkpoint_connection()
+            raise
+
+    def _initialize_agent(self) -> None:
         self.checkpointer = SqliteSaver(self._checkpoint_connection)
         session_summary = current_ai_terminal_session(
             self.checkpointer,
@@ -142,7 +151,9 @@ class AITerminal(
             run_event_handler=self._handle_plan_run_event,
             quality_gate_provider=self._quality_context,
         )
-        self.model = build_chat_model(self.config.service_config, service_name=self.config.service_name)
+        self.model = build_chat_model(
+            self.config.service_config, service_name=self.config.service_name, clients=self._model_clients,
+        )
         self.summary_middleware = build_summarization_middleware(
             self.model,
             project_root=self.project_root,
@@ -155,6 +166,12 @@ class AITerminal(
         def system_for_state(state):
             merged = merge_terminal_context(state, self._runtime_context_state)
             system = context_system_message(system_prompt, merged)
+            remaining = state.get("remaining_steps")
+            if self._acceptance is None and remaining is not None and remaining * 4 <= self.graph_recursion_limit:
+                system = system.model_copy(update={"content": system.content + (
+                    "\n\n本轮图步数即将耗尽。停止重复检索，优先核对已有回执和必要产物。"
+                    "已核实就按要求答复，缺证则报告缺口。不得重放操作，遵守停令、审批和未决核实要求。"
+                )})
             if self._acceptance is None and merged.get("current_plan_path"):
                 notice = self._run_notice(Path(merged["current_plan_path"]))
                 if notice:
@@ -164,7 +181,8 @@ class AITerminal(
         def request_inputs(state):
             if self._acceptance is not None:
                 return self._acceptance.inputs(self.tools)
-            return system_for_state(state), model_tools_for_state(self.tools, state)
+            tools, offered = plan_reference.offer(self, model_tools_for_state(self.tools, state))
+            return plan_reference.guide(system_for_state(state), offered), tools
 
         def history_view(messages, tools):
             if any(getattr(tool, "name", None) == "read_compression_archive" for tool in tools):
@@ -186,8 +204,11 @@ class AITerminal(
                 system, tools = acceptance.inputs(request.tools)
                 request = request.override(system_message=system, tools=tools)
             else:
-                tools = model_tools_for_state(request.tools, request.state)
-                request = request.override(tools=tools, messages=history_view(request.messages, tools))
+                tools, offered = plan_reference.offer(self, model_tools_for_state(request.tools, request.state))
+                request = request.override(
+                    system_message=plan_reference.guide(request.system_message, offered),
+                    tools=tools, messages=history_view(request.messages, tools),
+                )
             if acceptance is None and turn is not None and turn.pending_plan_check:
                 self._check_plan_feedback(turn, request.state["messages"])
             while True:
@@ -219,7 +240,15 @@ class AITerminal(
                     return response
                 turn.final_stop = stream.finish == "stop"
                 calls = response.result[-1].tool_calls
-                errors = argument_errors(calls)
+                turn.plan_offer = offered
+                expanded = []
+                errors = {}
+                for call in calls:
+                    try:
+                        expanded.append(plan_reference.expand(self, call, offered, single=len(calls) == 1))
+                    except ValueError as error:
+                        errors[call["id"]] = str(error)
+                errors.update(argument_errors(expanded))
                 if not errors:
                     turn.pending_plan_check = any(c["name"] == "update_work_plan" for c in calls)
                     if not turn.pending_plan_check:
@@ -239,6 +268,10 @@ class AITerminal(
             if self._acceptance is not None:
                 with plan_call(request.tool_call, self.thread_id, self._execution_turn_id()):
                     return self._acceptance.dispatch(request, handler)
+            turn = current_turn.get()
+            call = plan_reference.expand(self, request.tool_call, turn.plan_offer if turn else None)
+            if call is not request.tool_call:
+                request = request.override(tool_call=call)
             result = handle_group_call(request, handler, self.summary_middleware)
             if result is not None:
                 return result
@@ -249,6 +282,7 @@ class AITerminal(
                     message = handler(request)
             else:
                 message = handler(request)
+            plan_reference.remember(self, request, message)
             if request.tool_call["name"] in {"validate_plan", "review_plan_quality", "run_plan"}:
                 return self._advance_work_plan(request, message)
             return message

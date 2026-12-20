@@ -98,7 +98,29 @@ def tool_action(name: str) -> str:
     return TOOL_ACTIONS.get(name, name)
 
 
-def compact_tool_line(name: str, summary: str, *, count: int, running: int, failed: int) -> str:
+def read_file_summary(data: dict[str, Any], *, running: bool) -> str | None:
+    info = data.get("arguments" if running else "result")
+    if not isinstance(info, dict):
+        return None
+    path = info.get("path" if running else "relative_path")
+    if not isinstance(path, str) or not path:
+        return None
+    directory, _, filename = path.replace("\\", "/").rpartition("/")
+    if not filename:
+        return None
+    parts = [filename]
+    if running:
+        parts.extend(f"{key}={info[key]}" for key in ("start_line", "line_count") if key in info)
+    elif "line_count" in info:
+        parts.append(f"{info['line_count']} 行")
+    if directory:
+        parts.append(directory)
+    return " · ".join(parts)
+
+
+def compact_tool_line(
+    name: str, summary: str, *, count: int, running: int, failed: int, formatted: bool = False,
+) -> str:
     action = tool_action(name)
     if count == 1:
         label = f"{action}失败" if failed else f"正在{action}" if running else f"已{action}"
@@ -112,7 +134,7 @@ def compact_tool_line(name: str, summary: str, *, count: int, running: int, fail
         if running:
             states.append(f"运行中 {running}")
         label = " · ".join([*states, f"{action} {count} 次"])
-    if name in TOOL_ACTIONS:
+    if name in TOOL_ACTIONS and not formatted:
         if running and not failed and summary.startswith("(") and summary.endswith(")"):
             summary = summary[1:-1]
         if not failed and summary in {"ok=true", "ok", "完成", action, label}:

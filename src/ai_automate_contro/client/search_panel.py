@@ -2,14 +2,44 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from itertools import islice
+from typing import NamedTuple
+
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
+from textual.geometry import Region
 from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 
 from ai_automate_contro.client.commands import ClientCommandSpec
+
+
+class _SearchInput(Input):
+    @property
+    def _cursor_offset(self) -> int:
+        # Textual adds a padding cell at end-of-input. The IME belongs at
+        # the insertion point itself, including when the line fills the field.
+        return self._position_to_cell(self.cursor_position)
+
+    def on_resize(self) -> None:
+        self.call_after_refresh(self._reveal_cursor)
+
+    def _reveal_cursor(self) -> None:
+        if self.is_attached and self.app.screen.focused is self:
+            self.scroll_to_region(
+                Region(self._cursor_offset, 0, 1, 1), force=True, animate=False, immediate=True,
+            )
+            self.app.cursor_position = self.cursor_screen_offset
+            self.refresh()
+
+    def watch_scroll_x(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_x(old_value, new_value)
+        # Input updates the terminal position before scrolling the selection.
+        if self.is_attached and self.app.screen.focused is self:
+            self.app.cursor_position = self.cursor_screen_offset
 
 
 class _SearchResults(OptionList):
@@ -18,7 +48,12 @@ class _SearchResults(OptionList):
         self.scroll_to_highlight()
 
 
-class SearchPanel(ModalScreen[ClientCommandSpec | str]):
+class MessageHit(NamedTuple):
+    ordinal: int
+    preview: str
+
+
+class SearchPanel(ModalScreen[ClientCommandSpec | str | MessageHit]):
     DEFAULT_CSS = """
     SearchPanel { align: center middle; background: #101214 75%; }
     SearchPanel > Vertical { width: 96%; max-width: 90; height: 95%; max-height: 24;
@@ -37,21 +72,28 @@ class SearchPanel(ModalScreen[ClientCommandSpec | str]):
         )),
     ]
 
-    def __init__(self, entries: list[ClientCommandSpec] | tuple[str, ...]) -> None:
+    def __init__(
+        self, entries: list[ClientCommandSpec] | tuple[str, ...], *,
+        find: Callable[[str], Iterator[MessageHit]] | None = None,
+    ) -> None:
         super().__init__()
+        self.find = find
+        self._remaining: Iterator[MessageHit] = iter(())
         self.history = isinstance(entries, tuple)
         self.contextual = any(isinstance(item, ClientCommandSpec) and item.scope == "approval" for item in entries)
         self.entries = entries
-        self.matches: list[ClientCommandSpec | str] = []
+        self.matches: list[ClientCommandSpec | str | MessageHit] = []
         self.options = _SearchResults(markup=False, compact=True)
         self.usage = Static("", classes="usage", markup=False)
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Input(placeholder="搜索当前会话输入" if self.history else "搜索命令或说明", compact=True)
+            placeholder = "搜索当前会话输入" if self.history else "搜索命令或说明"
+            yield _SearchInput(placeholder="搜索用户消息和助手回复" if self.find else placeholder, compact=True)
             yield self.options
             yield self.usage
-            yield Static("Enter 填入  Esc 返回  PgUp/Dn", classes="keys")
+            action = "跳转" if self.find else "填入"
+            yield Static(f"Enter {action}  Esc 返回  PgUp/Dn", classes="keys")
 
     def on_mount(self) -> None:
         self._filter("")
@@ -62,6 +104,9 @@ class SearchPanel(ModalScreen[ClientCommandSpec | str]):
     def _filter(self, query: str) -> None:
         self.matches = []
         rows = []
+        if self.find:
+            self._remaining = self.find(query)
+            rows.extend(self._next_rows())
         for item in self.entries:
             label = item if isinstance(item, str) else f"{item.slash:<12} {item.description}"
             if query and query not in label.casefold():
@@ -72,13 +117,23 @@ class SearchPanel(ModalScreen[ClientCommandSpec | str]):
         self.options.highlighted = 0 if rows else None
         self._preview()
 
+    def _next_rows(self) -> list[Text]:
+        hits = list(islice(self._remaining, 50))
+        self.matches.extend(hits)
+        return [Text(hit.preview, no_wrap=True, overflow="ellipsis") for hit in hits]
+
     def _preview(self) -> None:
         index = self.options.highlighted
         if index is None:
-            self.usage.update("没有匹配项" if self.entries else "本会话还没有输入记录")
+            self.usage.update("没有匹配项" if self.entries or self.find else "本会话还没有输入记录")
             return
         item = self.matches[index]
-        self.usage.update(item[:240] if isinstance(item, str) else item.description)
+        if isinstance(item, MessageHit):
+            if index + 20 >= len(self.matches) and (rows := self._next_rows()):
+                self.options.add_options(rows)
+            self.usage.update(item.preview)
+        else:
+            self.usage.update(item[:240] if isinstance(item, str) else item.description)
 
     def on_option_list_option_highlighted(self) -> None:
         self._preview()

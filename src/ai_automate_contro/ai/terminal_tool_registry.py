@@ -119,14 +119,14 @@ AI_TERMINAL_TOOL_SPECS: dict[str, ToolSpec] = {
         "debug",
         terminal_tools.create_debug_workspace_tool,
         CreateDebugWorkspaceArgs,
-        "为 plan 包创建隔离的 output/debug 调试工作区。",
+        "为 plan 包创建隔离调试工作区。已有失败现场时优先用 prepare_failure_debug_workspace。",
         requires_project_root=True,
     ),
     "create_plan_package": ToolSpec(
         "plan",
         create_plan_package_tool,
         CreatePlanPackageArgs,
-        "创建新的 plan 包；空白 plan 传 automation_type，官方场景模板可传 template_id，并可用 template_params 覆盖模板变量。",
+        "仅为新需求创建 plan 包。修复失败运行用 prepare_failure_debug_workspace，不新建包。空白 plan 传 automation_type，官方场景模板可传 template_id，并可用 template_params 覆盖模板变量。",
         requires_project_root=True,
     ),
     "add_schedule": ToolSpec(
@@ -187,7 +187,7 @@ AI_TERMINAL_TOOL_SPECS: dict[str, ToolSpec] = {
         "core",
         grep_project_text_tool,
         GrepProjectTextArgs,
-        "用 ripgrep 渐进式搜索项目文本，再按需读取文件片段；路径不存在时会返回候选路径供继续修正。",
+        "用 ripgrep 搜索项目文本。搜索目录或文件只传 root_path，例如 handbook，勿传 path。路径不存在时返回候选路径。",
         requires_project_root=True,
     ),
     "inject_debug_steps": ToolSpec(
@@ -246,14 +246,14 @@ AI_TERMINAL_TOOL_SPECS: dict[str, ToolSpec] = {
         "debug",
         terminal_tools.prepare_failure_debug_workspace_tool,
         PrepareFailureDebugWorkspaceArgs,
-        "基于失败运行证据创建调试工作区，并在失败步骤前注入诊断。",
+        "用原件 plan_path 创建隔离副本并在失败步骤前注入诊断。指定失败现场时，output_dir 直接复制 analyze_latest_run_failure 返回的完整绝对路径，不要截取目录名或传产物 relative_path。后续 workspace 用返回的 workspace.root。",
         requires_project_root=True,
     ),
     "propose_debug_fix": ToolSpec(
         "debug",
         terminal_tools.propose_debug_fix_tool,
         ProposeDebugFixArgs,
-        "在调试工作区内生成保守的干净修复候选。",
+        "预览调试修复候选。先核对 analysis.output_dir，获准后 apply=true 只修改副本，默认不运行。",
         requires_project_root=True,
     ),
     "read_debug_workspace": ToolSpec(
@@ -278,7 +278,7 @@ AI_TERMINAL_TOOL_SPECS: dict[str, ToolSpec] = {
         "evidence",
         terminal_tools.read_output_artifact_tool,
         ReadOutputArtifactArgs,
-        "在 grep 或列表定位后，读取 output/ 下某个产物的受限片段。",
+        "读取包内产物片段。plan_path 用运行返回的 result.plan_path，relative_path 相对 output/。未知路径先 list_output_artifacts。核对实际路径、截断标志和本次写出证据。",
     ),
     "read_plan_package": ToolSpec(
         "plan",
@@ -298,7 +298,7 @@ AI_TERMINAL_TOOL_SPECS: dict[str, ToolSpec] = {
         "core",
         read_project_file_slice_tool,
         ReadProjectFileSliceArgs,
-        "在 grep 或列表定位后，读取某个项目文件的受限行片段。",
+        "定位文件后，用 path 指定单个文件，按行读取受限片段。勿传搜索工具的 root_path。",
         requires_project_root=True,
     ),
     "read_compression_archive": ToolSpec(
@@ -337,14 +337,14 @@ AI_TERMINAL_TOOL_SPECS: dict[str, ToolSpec] = {
         "debug",
         terminal_tools.run_debug_plan_tool,
         RunDebugPlanArgs,
-        "运行调试工作区内的 injected-plan/plan.json。",
+        "获准复验且校验通过后运行工作区内的 injected-plan/plan.json。读取产物用该副本入口。",
         requires_project_root=True,
     ),
     "run_plan": ToolSpec(
         "execution",
         terminal_tools.run_plan_tool,
         RunPlanArgs,
-        "运行 plan 包；前置必须通过 validate_plan 和 review_plan_quality，尤其是真实网站、登录、人工介入和本机导出。",
+        "运行 plan 包，前置必须通过 validate_plan 和 review_plan_quality。成功后核对写出文件用 evidence 组 read_output_artifact 和 result.plan_path。result.output_dir 指向本次运行证据目录。",
         requires_project_root=True,
     ),
     "run_schedule_now": ToolSpec(

@@ -438,8 +438,13 @@ class AITerminalStateMixin:
         connection = getattr(self, "_checkpoint_connection", None)
         if connection is None:
             return
-        connection.close()
         self._checkpoint_connection = None
+        try:
+            connection.close()
+        finally:
+            clients = getattr(self, "_model_clients", None)
+            if clients is not None:
+                clients.close()
 
     def _emit_activity(self, text: str, *, category: str, phase: str, **data: Any) -> None:
         payload = {"category": category, "phase": phase}

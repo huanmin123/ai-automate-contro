@@ -24,7 +24,7 @@ class SessionPanel(SearchPanel):
         self.empty_message = "正在读取会话…"
 
     def on_mount(self) -> None:
-        self.query_one(Input).placeholder = "搜索会话 ID 或最近对话"
+        self.query_one(Input).placeholder = "按会话名称或 ID 筛选"
         self.run_worker(self._load(), name="list-sessions")
 
     async def _load(self) -> None:
@@ -42,10 +42,10 @@ class SessionPanel(SearchPanel):
         rows = []
         self.matches = []
         for thread, session in self.sessions.items():
+            if query and query not in thread.casefold():
+                continue
             user = session.latest_user_preview
             reply = session.latest_assistant_preview
-            if query and query not in f"{thread} {user} {reply}".casefold():
-                continue
             prefix = "当前 " if thread == self.thread else ""
             label = f"{prefix}{thread}  {user or reply}".replace("\n", " ")
             rows.append(Text(label, no_wrap=True, overflow="ellipsis"))

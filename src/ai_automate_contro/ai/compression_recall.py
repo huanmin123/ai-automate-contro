@@ -17,7 +17,8 @@ from ai_automate_contro.ai.file_search import (
     clamp_int,
     truncate_line,
 )
-from ai_automate_contro.ai.session_compression import redact_image_data_urls, session_root
+from ai_automate_contro.ai.session_compression import redact_image_data_urls
+from ai_automate_contro.ai.session_paths import session_root
 from ai_automate_contro.ai.terminal_message_utils import message_content_to_text
 from ai_automate_contro.ai.tool_results import read_tool_result
 from ai_automate_contro.support.paths import path_from_text

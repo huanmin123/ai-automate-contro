@@ -1,0 +1,210 @@
+"""Model-side references through real LangGraph requests and isolated plan files."""
+import json
+from pathlib import Path
+import unittest
+
+import test_work_plan_progress as batches
+import test_terminal_requests as support
+from ai_automate_contro.ai.run_recovery import latest_for_source
+
+
+def schema(body, name):
+    tool = next(t["function"] for t in body["tools"] if t["function"]["name"] == name)
+    return tool["parameters"]["properties"]["plan_path"]
+
+
+def ref(body, name="validate_plan"):
+    value, = schema(body, name)["anyOf"][1]["properties"]["ref"]["enum"]
+    return {"ref": value}
+
+
+class References(unittest.TestCase):
+    terminal = support.TerminalRequests.terminal
+
+    def setUp(self):
+        support.TerminalRequests.setUp(self)
+        self.plan_path = self.plan_path.resolve()
+        self.plan["steps"] = [{"action": "print", "message": "offline"}]
+        self.plan_path.write_text(json.dumps(self.plan), encoding="utf8")
+        self.agent = self.terminal()
+        self.path = dict(plan_path=str(self.plan_path))
+        self.validate = ("validate_plan", self.path)
+        self.groups = ("select_tool_groups", dict(groups=["plan", "execution", "evidence"]))
+
+    def send(self, request, **kwargs):
+        if callable(self.replies[0]):
+            self.replies[0] = self.replies[0](json.loads(request.content))
+        return batches.WorkPlanProgress.send(self, request, **kwargs)
+
+    def ask(self, *calls):
+        self.replies = [*calls, "done"]
+        self.agent.ask_once("打印 offline")
+        self.assertFalse(self.replies)
+        return json.loads(self.sent[-1]["messages"][-1]["content"])
+
+    def test_current_example_matches_request(self):
+        marker = "当前入口参数示例"
+        def check(body):
+            system = body["messages"][0]["content"]
+            example = json.dumps({"plan_path": ref(body)}, separators=(",", ":"))
+            self.assertIn(example, system)
+            self.assertEqual(system.count(marker), 1)
+            preview = self.agent.summary_middleware.request_inputs
+            self.assertIn(example, preview(self.agent._context_state())[0].content)
+            self.assertNotIn(marker, preview({"active_tool_groups": []})[0].content)
+            return "select_tool_groups", {"groups": []}
+        self.ask(self.groups, self.validate, check)
+        self.assertNotIn(marker, self.sent[-1]["messages"][0]["content"])
+        self.ask(self.groups)
+        self.assertNotIn(marker, self.sent[-1]["messages"][0]["content"])
+
+    def test_progress_gate_and_ledger(self):
+        work = support.work_plan("打印 offline", "校验", "复查与运行")
+        work[1]["items"][0]["complete_on"] = dict(self.path, tool="validate_plan")
+        def check(body):
+            self.assertNotIn("anyOf", schema(body, "write_plan_package_file"))
+            return "validate_plan", dict(plan_path=ref(body))
+        result = self.ask(work, self.groups, ("read_plan_package", self.path), check,
+                          lambda b: ("review_plan_quality", dict(plan_path=ref(b), user_request="打印 offline")),
+                          lambda b: ("run_plan", dict(plan_path=ref(b, "run_plan"))))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(Path(result["result"]["plan_path"]), self.plan_path)
+        record = latest_for_source(self.root, self.plan_path)
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(Path(record["entry"]), self.plan_path)
+        self.assertEqual(self.agent._work_plan_state()["items"][0]["status"], "completed")
+        raw = self.sent[-1]["messages"][-2]["tool_calls"][0]["function"]["arguments"]
+        self.assertIn("ref", json.loads(raw)["plan_path"])
+
+    def test_no_quality_bypass(self):
+        result = self.ask(support.REVIEW_AND_RUN, self.groups, self.validate,
+                          lambda b: ("run_plan", dict(plan_path=ref(b))))
+        self.assertFalse(result["ok"])
+        self.assertIn("review_plan_quality", result["error"])
+        self.assertIsNone(latest_for_source(self.root, self.plan_path))
+
+    def test_end_turn_and_switch(self):
+        self.ask(self.groups, self.validate)
+        old = ref(self.sent[-1])
+        self.assertFalse(self.ask(("validate_plan", dict(plan_path=old)))["ok"])
+        other = self.plan_path.parent.parent / "second/plan.json"
+        other.parent.mkdir()
+        other.write_bytes(self.plan_path.read_bytes())
+        saved = []
+        def switch(body):
+            saved.append(ref(body))
+            return "validate_plan", dict(plan_path=str(other))
+        result = self.ask(support.REVIEW_AND_RUN, self.groups, self.validate, switch,
+                          lambda b: ("validate_plan", dict(plan_path=saved[0])))
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.agent._context_state()["current_plan_path"], str(other))
+
+    def test_failed_validation_cannot_issue_or_retain(self):
+        missing = self.root / "missing/plan.json"
+        result = self.ask(support.REVIEW_AND_RUN, self.groups, self.validate,
+                          ("validate_plan", dict(plan_path=str(missing))))
+        self.assertFalse(result["ok"])
+        self.assertNotIn("anyOf", schema(self.sent[-1], "validate_plan"))
+
+    def test_encoded_reference_requires_correction(self):
+        def encoded(body):
+            return "validate_plan", dict(plan_path=json.dumps(ref(body)))
+        def retry(body):
+            feedback = json.loads(body["messages"][-1]["content"])
+            self.assertFalse(feedback["executed"])
+            self.assertIn("JSON 字符串", feedback["error"])
+            return "validate_plan", dict(plan_path=ref(body))
+        result = self.ask(support.REVIEW_AND_RUN, self.groups, self.validate, encoded, retry)
+        self.assertTrue(result["ok"])
+        self.assertIsNone(latest_for_source(self.root, self.plan_path))
+
+    def test_literal_paths_are_preserved(self):
+        from unittest.mock import patch
+        from ai_automate_contro.ai.plan_reference import expand
+        offered = (None, {"validate_plan"})
+        call = {"name": "validate_plan", "args": {"plan_path": '{"ref":"12345678"}'}}
+        with patch.object(Path, "exists", return_value=True):
+            self.assertIs(expand(self.agent, call, offered), call)
+        self.assertIs(expand(self.agent, call, None), call)
+        call["args"]["plan_path"] = 'folder/{"ref":"12345678"}/plan.json'
+        self.assertIs(expand(self.agent, call, offered), call)
+
+    def test_encoded_batch_cannot_run(self):
+        def batch(body):
+            return [("run_plan", dict(plan_path=json.dumps(ref(body, "run_plan")))), self.validate]
+        self.ask(support.REVIEW_AND_RUN, self.groups, self.validate, batch)
+        for msg in self.sent[-1]["messages"][-2:]:
+            self.assertFalse(json.loads(msg["content"])["executed"])
+        self.assertIsNone(latest_for_source(self.root, self.plan_path))
+
+    def test_bad_reference_is_not_a_path(self):
+        def malformed(body):
+            token = ref(body)
+            return "validate_plan", dict(plan_path=dict(token, path=str(self.plan_path)))
+        result = self.ask(support.REVIEW_AND_RUN, self.groups, self.validate, malformed)
+        self.assertFalse(result["executed"])
+        self.assertIn("短引用", result["error"])
+
+    def test_rewrite_then_correct_stale_reference(self):
+        entry = self.plan_path.parent.parent / "orders/plan.json"
+        create = ("create_plan_package", dict(package_path=str(entry.parent), name="orders",
+                                               automation_type="browser"))
+        def write(**fields):
+            steps = [
+                dict(action="open_browser", name="orders", description="打开"),
+                dict(action="navigate", type="goto", url="http://127.0.0.1/", description="访问", **fields),
+            ]
+            return "write_plan_package_file", dict(plan_path=str(entry), relative_path="plan.json",
+                                                   json_value=dict(name="orders", automation_type="browser", steps=steps))
+
+        tokens = []
+        def validate(body):
+            tokens.append(ref(body))
+            return "validate_plan", dict(plan_path=tokens[0])
+
+        def retry(body):
+            return "validate_plan", dict(plan_path=ref(body))
+
+        result = self.ask(support.REVIEW_AND_RUN, self.groups, create, write(), validate,
+                          write(browser="orders"), validate, retry)
+        self.assertNotEqual(*tokens)
+        def receipt(i):
+            return json.loads(self.sent[i]["messages"][-1]["content"])
+        self.assertIn("browser", str(receipt(5)["errors"]))
+        rejected = receipt(7)
+        self.assertFalse(rejected["executed"])
+        self.assertEqual(rejected["error_type"], "invalid_arguments")
+        self.assertIn("核对目标", rejected["error"])
+        self.assertIn("改写后", self.sent[6]["messages"][0]["content"])
+        self.assertIn(json.dumps(tokens[1], separators=(",", ":")), self.sent[7]["messages"][0]["content"])
+        self.assertEqual(ref(self.sent[7]), tokens[1])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(Path(result["plan_path"]), entry)
+        self.assertIsNone(latest_for_source(self.root, entry))
+
+    def test_file_replaced(self):
+        def replace(body):
+            token = ref(body)
+            replacement = self.plan_path.with_suffix(".tmp")
+            replacement.write_bytes(self.plan_path.read_bytes())
+            replacement.replace(self.plan_path)
+            return "validate_plan", dict(plan_path=token)
+        self.assertFalse(self.ask(support.REVIEW_AND_RUN, self.groups, self.validate, replace)["ok"])
+        self.assertNotIn("当前入口参数示例", self.sent[-1]["messages"][0]["content"])
+
+    def test_mixed_batch_and_hidden_tool(self):
+        result = self.ask(support.REVIEW_AND_RUN, self.groups, self.validate,
+                          lambda b: [("validate_plan", dict(plan_path=ref(b))), self.validate])
+        self.assertFalse(result["ok"])
+        self.assertFalse(json.loads(self.sent[-1]["messages"][-2]["content"])["ok"])
+        result = self.ask(support.REVIEW_AND_RUN, self.validate,
+                          ("select_tool_groups", dict(groups=["plan"])),
+                          lambda b: ("run_plan", dict(plan_path=ref(b, "read_plan_package"))))
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["executed"])
+        self.assertIn("短引用", result["error"])
+        self.assertIsNone(latest_for_source(self.root, self.plan_path))
+
+
+if __name__ == "__main__":
+    unittest.main()

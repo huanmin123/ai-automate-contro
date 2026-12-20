@@ -23,6 +23,14 @@ LABELED_FILENAME_RE = re.compile(
     r"([^\s，。；;,/\\]+?\.(?:txt|csv|json|xlsx|md|html|png|jpg|jpeg|webp|pdf))",
     re.IGNORECASE,
 )
+# Writing the plan definition through the tool is not a runtime output request.
+_PLAN_FILE = r"""[“"'`]?plan\.json[”"'`]?"""
+_JSON_WRITE = r"""(?:使用|用)\s*[“"'`]?json_value[”"'`]?\s*写入?"""
+_PLAN_DEFINITION_RE = re.compile(
+    rf"(?:{_JSON_WRITE}\s*{_PLAN_FILE}|(?:^|(?<=[，。；,;\n]))[ \t]*{_PLAN_FILE}\s*{_JSON_WRITE})"
+    r"(?=$|[\s，。；,;])",
+    re.IGNORECASE,
+)
 TEMPLATE_RE = re.compile(r"{{\s*([A-Za-z0-9_.-]+)\s*}}")
 ACCOUNT_VALUE_RE = re.compile(
     r"(?:账户名称|登录账号|账号|账户|用户名|用户|邮箱|email|username|user)\s*(?:[:：=是为]\s*)?([A-Za-z0-9_@+\-][A-Za-z0-9._@+\-]{1,})",
@@ -1513,7 +1521,8 @@ def _profile_request(user_request: str, evidence_summary: str, planned_output_pa
     request_context = f"{request}\n{planned_output_path or ''}"
     urls = _dedupe(URL_RE.findall(request))
     output_hint = planned_output_path or _extract_output_hint(request)
-    output_filename = _extract_output_filename(planned_output_path, request)
+    output_request = _PLAN_DEFINITION_RE.sub(" ", request)
+    output_filename = _extract_output_filename(planned_output_path, output_request)
     password_values = _credential_values(PASSWORD_VALUE_RE.findall(request))
     login_intent = _contains_any(request, LOGIN_TOKENS)
     credential_context = login_intent or _contains_any(request, PASSWORD_FIELD_TOKENS)
@@ -1544,7 +1553,7 @@ def _profile_request(user_request: str, evidence_summary: str, planned_output_pa
         "mentions_password": bool(password_values) or (login_intent and _contains_any(request, PASSWORD_REQUEST_TOKENS)),
         "account_values": [value for value in account_values if value],
         "password_values": [value for value in password_values if value],
-        "needs_output": bool(output_hint or output_filename) or _contains_any(request, OUTPUT_TOKENS),
+        "needs_output": bool(output_hint or output_filename) or _contains_any(output_request, OUTPUT_TOKENS),
         "needs_extraction": file_data_intent or _contains_any(request, EXTRACTION_TOKENS),
         "file_data_intent": file_data_intent,
         "file_data_transform_explicit": file_data_transform_explicit,

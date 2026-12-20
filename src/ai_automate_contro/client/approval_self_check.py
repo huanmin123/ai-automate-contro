@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -11,7 +12,8 @@ from ai_automate_contro.client.approval_view import ApprovalDetails, ApprovalNot
 from ai_automate_contro.client.backend import FakeAgentBackend, _client_event_from_terminal_event
 from ai_automate_contro.client.events import ClientEvent
 from ai_automate_contro.client.textual_app import (
-    AICTextualApp, ApprovalBlock, CommandPalette, Composer, _format_approval_text,
+    AICTextualApp, ApprovalBlock, CommandPalette, Composer, TurnSummary, TurnSummaryBlock,
+    _format_approval_text, _format_transcript_markdown,
 )
 
 
@@ -64,7 +66,15 @@ async def check_approval_choices() -> dict[str, Any]:
         notice = app.query_one(ApprovalNotice)
         await pilot.resize_terminal(48, 16)
         long_request = _long_approval_event()
+        app._active_summary = TurnSummary("等待审批")
         await app._handle_client_event(long_request)
+        await app._emit_turn_summary(app._active_summary)
+        app._active_summary = None
+        exported = _format_transcript_markdown(app._transcript_records)
+        checks["pending_summary"] = (
+            not app.query(TurnSummaryBlock) and len(app.query(ApprovalBlock)) == 1
+            and long_request.text in exported and exported.count("本轮结果") == 1
+        )
         await pilot.press("tab")
         await pilot.pause()
         visible = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
@@ -95,6 +105,11 @@ async def check_approval_choices() -> dict[str, Any]:
         await app._handle_client_event(ClientEvent("context_updated", data={"thread_id": "A", "pending_approval": False}))
         await pilot.pause()
         checks["details_expired"] = app.screen is app.default_screen and not notice.display and not notice.prompt
+        resumed = TurnSummary("继续执行")
+        resumed.approvals.append(prompt)
+        resumed.tools_done.append("run_plan")
+        await app._emit_turn_summary(resumed)
+        checks["resumed_summary"] = "完成 run_plan" in app.query_one(TurnSummaryBlock).text
         composer.clear()
         await pilot.resize_terminal(62, 18)
         await app._handle_client_event(request)
@@ -153,6 +168,24 @@ async def check_approval_choices() -> dict[str, Any]:
         )
         composer.clear()
         await pilot.pause()
+        await pilot.press(*"/approve")
+        await app._handle_client_event(request)
+        await pilot.press("ctrl+z", "enter")
+        checks["manual_expired"] = not composer.text and not backend.submitted
+        await pilot.press(*"/approve", "backspace")
+        await app._handle_client_event(request)
+        await pilot.press("ctrl+z")
+        checks["manual_undo"] = composer.text != "/approve" and not backend.submitted
+        composer.clear()
+        await pilot.pause()
+        await pilot.press(*"/reject no")
+        await app._handle_client_event(ClientEvent("context_updated", data={**state, "thread_id": "C"}))
+        await pilot.press("enter")
+        checks["manual_switched"] = (
+            composer.text == "/reject no" and not backend.submitted and "审批已变化" in app._format_status_line()
+        )
+        composer.clear()
+        await pilot.pause()
         await pilot.press("tab", "down", "enter", "enter", "enter")
         checks["approve_once"] = backend.submitted == ["/approve"]
         await app._handle_client_event(request)
@@ -193,5 +226,110 @@ async def check_approval_choices() -> dict[str, Any]:
         )
     guidance = '请检查当前 Playwright 浏览器窗口和运行产物；确认通过后输入“继续”，要停止输入“停止”。'
     prompt = _format_approval_text(guidance, approval_kind="active_wait", wait_type="post_run_inspection")
+    checks.update(await _check_delayed_status())
+    checks.update(await _check_escape_dispatch())
     checks["single_hint"] = prompt.count("Playwright") == 1 and prompt.count("继续") == 1
     return {"name": "textual_client_approval_choices", "passed": all(checks.values()), "detail": checks}
+
+
+async def _check_delayed_status() -> dict[str, bool]:
+    """A slow initial /status must not restore old prompts over later context."""
+    class DelayedStatus(FakeAgentBackend):
+        async def status_snapshot(self) -> dict[str, Any]:
+            if started.is_set():
+                return {"thread_id": "B", "pending_approval": False}
+            started.set()
+            await release.wait()
+            return {
+                "thread_id": "A", "pending_approval": source != "approval",
+                "pending_approval_kind": "tool_approval" if source != "approval" else "",
+            }
+
+    checks = {}
+    for source in ("event", "refresh", "approval"):
+        started, release = asyncio.Event(), asyncio.Event()
+        app = AICTextualApp(DelayedStatus())
+        async with app.run_test(size=(60, 18)):
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                if source == "refresh":
+                    await app._refresh_backend_status()
+                elif source == "event":
+                    await app._handle_client_event(ClientEvent("context_updated", data={"thread_id": "B"}))
+                else:
+                    await app._handle_client_event(ClientEvent(
+                        "approval_requested", text="新请求", data={"approval_kind": "tool_approval"},
+                    ))
+            finally:
+                release.set()
+            await app.workers.wait_for_complete()
+            if source == "approval":
+                checks["late_approval"] = app._is_tool_approval_pending() and app._approval_notice.display
+            else:
+                checks["late_" + source] = app._work_plan_thread_id == "B" and not app._is_tool_approval_pending()
+    return checks
+
+
+async def _check_escape_dispatch() -> dict[str, bool]:
+    class BlockingDecision(_ApprovalBackend):
+        def __init__(self):
+            super().__init__()
+            self.release = asyncio.Event()
+            self.resume = asyncio.Event()
+            self.stops: list[str] = []
+            self.interrupts = 0
+
+        async def confirm_active_wait(self, message: str) -> AsyncIterator[ClientEvent]:
+            self.stops.append(message)
+            await self.release.wait()
+            yield ClientEvent("error", text="测试等待失败")
+
+        async def stream(self, message: str) -> AsyncIterator[ClientEvent]:
+            self.submitted.append(message)
+            yield ClientEvent("status", text="正在处理")
+            yield ClientEvent("context_updated", data=await self.status_snapshot())
+            yield ClientEvent("activity", data={"source_kind": "turn", "phase": "start"})
+            await self.release.wait()
+            if len(self.submitted) == 1:
+                raise RuntimeError("测试拒绝失败")
+            yield ClientEvent("assistant_delta", text="已继续")
+            await self.resume.wait()
+
+        async def interrupt(self) -> ClientEvent:
+            self.interrupts += 1
+            self.resume.set()
+            return ClientEvent("interrupted", text="已中断")
+
+    backend = BlockingDecision()
+    app = AICTextualApp(backend)
+    checks = {}
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._handle_escape_key()
+        app._handle_escape_key()
+        await pilot.press("escape")
+        await pilot.pause()
+        checks["reject_once"] = len(backend.submitted) == 1 and not app._queue and not backend.interrupts
+        backend.release.set()
+        await app.workers.wait_for_complete()
+        await pilot.press("escape")
+        await pilot.pause()
+        checks["reject_retry"] = len(backend.submitted) == 2
+        await pilot.press("escape")
+        await pilot.pause()
+        backend.resume.set()
+        await app.workers.wait_for_complete()
+        checks["interrupt_after_reject"] = backend.interrupts == 1
+
+        backend.release.clear()
+        await app._handle_client_event(ClientEvent(
+            "approval_requested", text="等待操作", data={"approval_kind": "active_wait"},
+        ))
+        app._handle_escape_key()
+        app._handle_escape_key()
+        await pilot.press("escape")
+        await pilot.pause()
+        checks["stop_once"] = backend.stops == ["停止"] and backend.interrupts == 1
+        backend.release.set()
+        await app.workers.wait_for_complete()
+    return checks

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime
@@ -12,10 +12,9 @@ import json
 import os
 from pathlib import Path
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unicodedata import east_asian_width
 
-from rich.markdown import Markdown
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -24,9 +23,10 @@ from textual.css.query import NoMatches
 from textual.events import Click, Paste, Resize
 from textual.message import Message
 from textual.timer import Timer
-from textual.widgets import Static, TextArea
+from textual.widgets import Input, Static, TextArea
 
 from ai_automate_contro.ai.work_plan import WORK_GOAL_STATUS_LABELS, format_work_goal
+from ai_automate_contro.client import windows_clipboard
 from ai_automate_contro.client.backend import AITerminalBackend, AgentClientBackend
 from ai_automate_contro.client.backend import CONFIRM_CURRENT_WAIT, FEEDBACK_OR_CORRECTION
 from ai_automate_contro.client.commands import (
@@ -39,16 +39,23 @@ from ai_automate_contro.client.commands import (
 )
 from ai_automate_contro.client.approval_view import ApprovalDetails, ApprovalNotice
 from ai_automate_contro.client.events import ClientEvent
+from ai_automate_contro.client.message_selection import SelectableMessage
 from ai_automate_contro.client.folded_paste import PasteTextArea
 from ai_automate_contro.client.path_completion import ImagePathPanel
-from ai_automate_contro.client.presentation import compact_tool_line, tool_action, welcome_text
+from ai_automate_contro.client.presentation import compact_tool_line, read_file_summary, tool_action, welcome_text
 from ai_automate_contro.client.image_preview import ImagePreview
 from ai_automate_contro.client.input_history import PromptHistory
-from ai_automate_contro.client.search_panel import SearchPanel
+from ai_automate_contro.client.queue_panel import QueuedPrompt, QueuePanel
+from ai_automate_contro.client.search_panel import MessageHit, SearchPanel
 from ai_automate_contro.client.session_panel import SessionPanel
-from ai_automate_contro.client.stream_preview import StreamPreview
+from ai_automate_contro.client.shortcuts import ShortcutPanel
+from ai_automate_contro.client.stream_preview import StreamPreview, render_markdown
 from ai_automate_contro.client.transcript import Transcript
 from ai_automate_contro.app.errors import format_error_for_terminal
+
+
+if TYPE_CHECKING:
+    from ai_automate_contro.client.assistant_markdown import Markdown
 
 
 MAX_TOOL_DETAIL_CHARS = 420
@@ -107,6 +114,17 @@ class TurnSummary:
         )
 
 
+class Intervention(str):
+    """One confirmed batch, separate from input received while stopping."""
+
+
+@dataclass(frozen=True)
+class InterruptTarget:
+    turn_id: int | None
+    task: asyncio.Task[None] | None
+    count: int
+
+
 class EscapeOperation(Enum):
     CANCEL_WAIT = "取消等待"
     REJECT = "拒绝"
@@ -115,7 +133,7 @@ class EscapeOperation(Enum):
     DISMISS = "收起"
 
 
-class MessageBlock(Static):
+class MessageBlock(SelectableMessage):
     def __init__(
         self, text: str = "", *, role: str, streaming: bool = False,
         markdown: Callable[[str], Markdown] | None = None, **kwargs: Any,
@@ -178,7 +196,7 @@ class MessageBlock(Static):
         if self.role == "assistant" and self.text:
             if self.streaming:
                 return Text(self.text)
-            return self._markdown(self.text) if self._markdown else Markdown(self.text, hyperlinks=False)
+            return (self._markdown or render_markdown)(self.text)
         if self.role in {"verification", "tool"}:
             return Text(self.text)
         if self.role == "user":
@@ -212,6 +230,32 @@ class ToolCall:
     record_index: int
     # The first call owns the group override, including while its page is archived.
     expanded: bool | None = None
+    full_detail: str | None = None
+    preview: str | None = None
+
+    def detail(self) -> str:
+        if self.full_detail is None:
+            self.full_detail = _format_tool_event(self.event, show_details=True)
+        return self.full_detail
+
+    def display_detail(self) -> str:
+        if self.preview is None:
+            full = self.detail()
+            self.preview = _tool_preview(full) if _tool_phase(self.event) == "done" else full
+        return self.preview
+
+    def record(self, show_details: bool) -> str:
+        return self.detail() if show_details else _format_tool_event(self.event, show_details=False)
+
+
+def _tool_preview(text: str) -> str:
+    # Limit both rows and characters, including single-line JSON string values.
+    side_lines, side_chars = 200, 8000
+    if len(text) <= 2 * side_chars and text.count("\n") < 2 * side_lines:
+        return text
+    head = "\n".join(text[:side_chars].split("\n", side_lines)[:side_lines])
+    tail = "\n".join(text[-side_chars:].rsplit("\n", side_lines)[-side_lines:])
+    return f"{head}\n… 已省略中间内容，用 /export 查看全文 …\n{tail}"
 
 
 class ToolBlock(MessageBlock):
@@ -234,7 +278,7 @@ class ToolBlock(MessageBlock):
         return Text(("▾ " if self.expanded else "▸ ") + self.text)
 
     def on_click(self, event: Click) -> None:
-        if event.button != 1:
+        if event.button != 1 or self.text_selection is not None:
             return
         event.stop()
         self.calls[0].expanded = not self.expanded
@@ -263,6 +307,7 @@ class ToolBlock(MessageBlock):
 
     def finish(self, call: ToolCall, event: ClientEvent, *, show_details: bool) -> None:
         call.event = event
+        call.full_detail = call.preview = None
         self.running -= 1
         if _tool_phase(event) == "failed":
             self.failures.append(call)
@@ -270,10 +315,21 @@ class ToolBlock(MessageBlock):
 
     def _display_text(self, show_details: bool) -> str:
         if show_details:
-            return "\n\n".join(_format_tool_event(call.event, show_details=True) for call in self.calls)
+            return "\n\n".join(call.display_detail() for call in self.calls)
         latest = (self.failures or self.calls)[-1].event
+        summary = _tool_summary(latest)
+        read_summary = None
+        if self.failures:
+            # A long output path in the event summary can hide the actual error.
+            result = latest.data.get("result")
+            if isinstance(result, dict) and result.get("error"):
+                summary = str(result["error"])
+        elif self.tool_name == "read_project_file_slice":
+            # The backend summary may already have clipped the filename.
+            read_summary = read_file_summary(latest.data, running=latest.kind == "tool_started")
         return compact_tool_line(
-            self.tool_name, _single_line_preview(_tool_summary(latest), limit=MAX_COMPACT_EVENT_CHARS),
+            self.tool_name, _single_line_preview(read_summary or summary, limit=MAX_COMPACT_EVENT_CHARS),
+            formatted=read_summary is not None,
             count=len(self.calls), running=self.running, failed=len(self.failures),
         )
 
@@ -477,7 +533,12 @@ class PendingQueuePanel(Static):
 
     def _render_text(self) -> str:
         preview = " · ".join(_single_line_preview(text, limit=48) for text in self.messages[:2])
-        return f"待处理 {len(self.messages)} 条  {preview}"
+        return f"待处理 {len(self.messages)} 条 · F4  {preview}"
+
+    def on_click(self, event: Click) -> None:
+        if event.button == 1:
+            event.stop()
+            self.app.action_show_queue()
 
 
 class Composer(PasteTextArea):
@@ -485,6 +546,7 @@ class Composer(PasteTextArea):
         Binding("ctrl+home", "draft_start", "草稿开头", show=False),
         Binding("ctrl+end", "draft_end", "草稿末尾", show=False),
         Binding("f2", "expand_pastes", "展开粘贴", show=False),
+        Binding("ctrl+f", "find_message", "搜索对话", show=False),
         Binding("ctrl+r", "history_search", "搜索输入", show=False),
         Binding("enter", "submit", "发送", show=False),
         Binding("up", "cursor_up", "上一项", show=False),
@@ -504,10 +566,23 @@ class Composer(PasteTextArea):
     class PaletteRequested(Message):
         composer: "Composer"
         action: str
+        clipboard_sequence: int | None = None
 
         @property
         def control(self) -> "Composer":
             return self.composer
+
+    _last_paste: tuple[bool, float, int, tuple[int, int]] | None = None
+
+    def on_blur(self) -> None:
+        self._last_paste = None
+        self.app._invalidate_image_paste()
+
+    def action_copy(self) -> None:
+        if any(isinstance(widget, MessageBlock) for widget in self.screen.selections):
+            self.screen.action_copy_text()
+        else:
+            super().action_copy()
 
     def action_draft_start(self) -> None:
         self.move_cursor((0, 0))
@@ -531,6 +606,9 @@ class Composer(PasteTextArea):
         self.app.push_screen(ImagePathPanel(self.app.project_root, value), accept)
         return True
 
+    def action_find_message(self) -> None:
+        self.app._open_message_search()
+
     def action_history_search(self) -> None:
         self.app._open_search(history=True)
 
@@ -543,13 +621,27 @@ class Composer(PasteTextArea):
         self.post_message(self.Submitted(self, text).set_sender(self))
 
     def action_newline(self) -> None:
-        self.insert("\n")
+        self.replace("\n", *self.selection, maintain_selection_offset=False)
 
-    def action_paste(self) -> None:
-        # Text paste is handled by Textual's Paste event. This action is the
-        # image-clipboard fallback for terminals that surface Ctrl+V as a key.
+    async def action_paste(self) -> None:
         self._log_input_debug("action_paste", before_text=self.text)
-        self.post_message(self.PaletteRequested(self, "paste").set_sender(self))
+        sequence = None
+        if windows_clipboard.enabled(self.app):
+            sequence = windows_clipboard.sequence()
+            draft, selection = self.text, self.selection
+            try:
+                text = await asyncio.to_thread(windows_clipboard.read_text)
+                windows_clipboard.check_sequence(sequence)
+            except (OSError, RuntimeError) as error:
+                self.app.notify(str(error), title="读取剪贴板失败", severity="error")
+                return
+            if not self.has_focus or self.text != draft or self.selection != selection:
+                return
+            if text is not None:
+                if text:
+                    await self._insert_paste(Paste(text), from_key=True)
+                return
+        self.post_message(self.PaletteRequested(self, "paste", sequence).set_sender(self))
 
     def on_resize(self, _: Resize) -> None:
         # TextArea rewraps during Resize, after the app's resize handler.
@@ -583,6 +675,8 @@ class Composer(PasteTextArea):
         return True
 
     async def _on_key(self, event: Any) -> None:
+        if event.key != "ctrl+v":
+            self._last_paste = None
         self._log_input_debug("key", event=event, before_text=self.text)
         if event.key in ("pageup", "pagedown"):
             event.stop()
@@ -631,15 +725,34 @@ class Composer(PasteTextArea):
 
     async def _on_paste(self, event: Paste) -> None:
         self._log_input_debug("paste", event=event, paste_text=event.text, before_text=self.text)
+        event.stop()
+        event.prevent_default()
         if event.text:
-            event.stop()
-            event.prevent_default()
-            if not self.fold_paste(event.text):
-                await super()._on_paste(event)
+            await self._insert_paste(event, from_key=False)
             self._log_input_debug("paste_after_super", event=event, paste_text=event.text, after_text=self.text)
             return
-        self.post_message(self.PaletteRequested(self, "paste").set_sender(self))
+        sequence = windows_clipboard.sequence() if windows_clipboard.enabled(self.app) else None
+        self.post_message(self.PaletteRequested(self, "paste", sequence).set_sender(self))
         self._log_input_debug("paste_empty_requested_clipboard", event=event, after_text=self.text)
+
+    async def _insert_paste(self, event: Paste, *, from_key: bool) -> None:
+        # Some terminals report one gesture as both Ctrl+V and bracketed paste.
+        # Pair only opposite sources, once, without retaining the pasted text.
+        local = windows_clipboard.enabled(self.app)
+        if local:
+            fingerprint = hash(event.text.replace("\r\n", "\n").replace("\r", "\n"))
+            previous, self._last_paste = self._last_paste, None
+            if previous is not None:
+                key, when, content, cursor = previous
+                if (
+                    key != from_key and monotonic() - when < 0.2 and content == fingerprint
+                    and self.selection.is_empty and self.cursor_location == cursor
+                ):
+                    return
+        if not self.fold_paste(event.text):
+            await super()._on_paste(event)
+        if local:
+            self._last_paste = from_key, monotonic(), fingerprint, self.cursor_location
 
     def _consume_line_continuation(self) -> bool:
         text = self.expanded_text
@@ -900,7 +1013,9 @@ class AICTextualApp(App[None]):
         ("ctrl+c", "quit", "退出"),
         ("ctrl+q", "quit", "退出"),
         ("alt+end", "follow_output", "回到最新"),
+        ("f1", "show_shortcuts", "快捷键"),
         ("f3", "preview_images", "预览图片"),
+        ("f4", "show_queue", "待处理消息"),
         ("ctrl+g", "approval_details", "确认详情"),
     ]
 
@@ -918,6 +1033,7 @@ class AICTextualApp(App[None]):
         self.title = title
         self._queue: deque[str] = deque()
         self._prompt_history = PromptHistory()
+        self._image_paste_revision = 0
         self._client_closing = False
         self._busy = False
         self._drain_scheduled = False
@@ -926,13 +1042,17 @@ class AICTextualApp(App[None]):
         self._transcript_lock = asyncio.Lock()
         self._active_tools: dict[str, deque[tuple[ToolBlock, ToolCall]]] = {}
         self._last_tool: ToolBlock | None = None
+        self._last_progress: MessageBlock | None = None
         self._tool_calls: list[ToolCall] = []
         self._show_tool_details = False
+        self._message_locations: list[tuple[int, int]] = []
         self._transcript_records: list[tuple[str, str]] = []
         self._status_message = "就绪"
         self._approval_draft = False
         self._approval_expired = False
+        self._escape_decision: EscapeOperation | None = None
         self._backend_status: dict[str, Any] = {}
+        self._status_revision = 0
         self._approval_notice = ApprovalNotice()
         self._work_plan = WorkPlan()
         self._work_plan_thread_id = ""
@@ -945,11 +1065,15 @@ class AICTextualApp(App[None]):
         self._thinking_timer: Timer | None = None
         self._active_turn_id: int | None = None
         self._active_turn_task: asyncio.Task[None] | None = None
-        self._interrupting = False
+        self._interrupt_done = asyncio.Event()
+        self._interrupt_done.set()
         self._turn_sequence = 0
+        self._wait_sequence = 0
+        self._answered_wait: int | None = None
         self._suppressed_turn_ids: set[int] = set()
         self._active_summary: TurnSummary | None = None
         self._pre_echoed_queue_messages: deque[str] = deque()
+        self._first_draft = True
         self._input_debug_enabled = os.environ.get("AIC_TEXTUAL_INPUT_DEBUG", "0").lower() not in {
             "0",
             "false",
@@ -980,6 +1104,7 @@ class AICTextualApp(App[None]):
                 yield Static("", id="status")
 
     def on_mount(self) -> None:
+        self.screen_change_signal.subscribe(self, self._screen_changed, immediate=True)
         self._transcript.anchor()
         self.query_one("#composer", Composer).focus()
         self._sync_composer_height()
@@ -992,8 +1117,44 @@ class AICTextualApp(App[None]):
         )
         self.run_worker(self._refresh_backend_status(), name="initial-status", exclusive=False)
 
+    def _screen_changed(self, _: Any) -> None:
+        self._invalidate_image_paste()
+        self.call_after_refresh(self._sync_input_cursor)
+
+    def _sync_input_cursor(self) -> None:
+        # A resize rewraps TextArea without moving its selection. The terminal
+        # still uses the previous cursor coordinates for the IME until repainted.
+        field = self.screen.focused
+        if not isinstance(field, (TextArea, Input)) or not field.is_attached:
+            return
+        if isinstance(field, TextArea):
+            field.scroll_cursor_visible(animate=False)
+        position = field.cursor_screen_offset
+        if self.cursor_position != position:
+            self.cursor_position = position
+            field.refresh()
+
+    def on_text_selected(self) -> None:
+        if self.screen is self.default_screen and any(isinstance(w, MessageBlock) for w in self.screen.selections):
+            self.screen.set_focus(self.query_one(Composer), scroll_visible=False)
+
+    def _invalidate_image_paste(self) -> None:
+        self._image_paste_revision += 1
+
+    def on_text_area_selection_changed(self, event: TextArea.SelectionChanged) -> None:
+        if isinstance(event.text_area, Composer):
+            self._invalidate_image_paste()
+            if self.screen is self.default_screen and self.screen.selections:
+                self.screen.clear_selection()
+
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         if event.text_area.id == "composer":
+            if self._first_draft and not self._client_closing and isinstance(self.backend, AITerminalBackend):
+                draft = event.text_area.text.lstrip()
+                if draft and not draft.startswith("/"):
+                    self._first_draft = False
+                    self.backend.prepare_first_request()
+            self._invalidate_image_paste()
             self._sync_command_palette()
             self._sync_composer_height()
             self._sync_welcome()
@@ -1017,6 +1178,9 @@ class AICTextualApp(App[None]):
         text = event.value
         command_text = text.strip()
         if self._handle_palette_submit_completion(command_text):
+            return
+        if self._wait_answered() and not _is_command_input(text):
+            self._set_status("已收到输入，等待更新，草稿未发送")
             return
         approval = _is_approval_command(command_text)
         if approval:
@@ -1048,10 +1212,19 @@ class AICTextualApp(App[None]):
             return
         if await self._handle_local_command(command_text):
             return
+        if self._interrupting and self._has_active_wait() and not _is_command_input(text):
+            self._enqueue_user_message(Intervention(text))
+            return
         if self._has_active_wait():
+            wait = self._wait_identity()
+            context = self._active_turn_input_context()
             await self._add_message(text, role="user")
-            self._set_status("已收到输入，正在判断")
-            self.run_worker(self._route_active_turn_input(text, pre_echoed=True), name="active-turn-input", exclusive=False)
+            if wait == self._wait_identity() and not self._interrupting:
+                self._set_status("已收到输入，正在判断")
+            self.run_worker(
+                self._route_active_turn_input(text, wait, context),
+                name="active-turn-input", group="active-turn-input", exclusive=False,
+            )
             return
         if self._busy and _is_busy_direct_command(text):
             await self._add_message(text, role="user")
@@ -1059,8 +1232,20 @@ class AICTextualApp(App[None]):
             return
         if not self._backend_status.get("pending_approval") and not self._backend_status.get("pending_attachments"):
             self._prompt_history.remember(text)
+            if QueuedPrompt.accepts(text) and not self._image_command_pending():
+                text = QueuedPrompt(text)
         self._enqueue_user_message(text)
         self._schedule_queue_drain()
+
+    def copy_to_clipboard(self, text: str) -> None:
+        if not windows_clipboard.enabled(self):
+            return super().copy_to_clipboard(text)
+        try:
+            windows_clipboard.write_text(text)
+        except (OSError, RuntimeError) as error:
+            self.notify(str(error), title="复制失败", severity="error")
+            return
+        self._clipboard = text
 
     def on_composer_palette_requested(self, event: Composer.PaletteRequested) -> None:
         event.stop()
@@ -1076,7 +1261,9 @@ class AICTextualApp(App[None]):
             self._hide_command_palette()
             return
         if event.action == "paste":
-            self.run_worker(self._paste_from_clipboard(event.composer), name="composer-paste", exclusive=False)
+            self.run_worker(
+                self._paste_from_clipboard(event.composer, event.clipboard_sequence), name="composer-paste",
+            )
             return
         palette = self._palette()
         if event.action == "complete":
@@ -1102,24 +1289,50 @@ class AICTextualApp(App[None]):
             return
         self._cancel_or_interrupt()
 
+    @property
+    def _interrupting(self) -> bool:
+        return not self._interrupt_done.is_set()
+
+    def _claim_interrupt(self) -> InterruptTarget:
+        self._wait_sequence += 1
+        self._interrupt_done.clear()
+        return InterruptTarget(self._active_turn_id, self._active_turn_task, len(self._queue))
+
+    def _wait_answered(self) -> bool:
+        return self._has_active_wait() and self._answered_wait == self._wait_sequence
+
+    def _claim_wait_reply(self) -> int:
+        # Invalidate classifications already in flight and reserve this prompt
+        # until a new request arrives, even if it has exactly the same wording.
+        self._wait_sequence += 1
+        self._answered_wait = self._wait_sequence
+        return self._wait_sequence
+
     def _escape_operation(self) -> EscapeOperation | None:
         """Use one priority order for the footer and the actual Esc dispatch."""
+        if self._escape_decision is not None or self._interrupting or self._wait_answered():
+            return None
         if self._has_active_wait() and not self._queue:
             return EscapeOperation.CANCEL_WAIT
         if not self._busy:
             return EscapeOperation.REJECT if self._is_tool_approval_pending() else None
-        if self._interrupting:
-            return None
         return EscapeOperation.INTERVENE if self._queue else EscapeOperation.INTERRUPT
 
     def _cancel_or_interrupt(self) -> None:
+        if self._escape_decision is not None:
+            return
         operation = self._escape_operation()
+        # Claim the decision before scheduling. Two keys can arrive in one frame.
+        if operation in (EscapeOperation.CANCEL_WAIT, EscapeOperation.REJECT):
+            self._escape_decision = operation
         if operation is EscapeOperation.CANCEL_WAIT:
-            self.run_worker(self._cancel_active_wait_from_escape(), name="escape-cancel-active-wait", exclusive=False)
+            generation = self._claim_wait_reply()
+            self.run_worker(self._cancel_active_wait_from_escape(generation), name="escape-cancel-active-wait", exclusive=False)
         elif operation is EscapeOperation.REJECT:
             self.run_worker(self._reject_pending_approval_from_escape(), name="escape-reject-pending-approval", exclusive=False)
         elif operation:
-            self.run_worker(self._interrupt_active_turn(), name="interrupt-active-turn", exclusive=False)
+            target = self._claim_interrupt()
+            self.run_worker(self._interrupt_active_turn(target), name="interrupt-active-turn", exclusive=False)
         elif self._interrupting:
             self._set_status("正在中断")
         elif self._backend_status.get("pending_approval"):
@@ -1127,25 +1340,38 @@ class AICTextualApp(App[None]):
         else:
             self._hide_command_palette()
 
-    async def _route_active_turn_input(self, text: str, *, pre_echoed: bool = False) -> None:
+    def _wait_identity(self) -> tuple[Any, ...]:
+        return (
+            self._work_plan_thread_id, self._active_turn_id, self._wait_sequence,
+            self._interrupting, self._approval_notice.wait_key,
+        )
+
+    async def _route_active_turn_input(
+        self, text: str, wait: tuple[Any, ...], context: dict[str, Any],
+    ) -> None:
         try:
-            intent = await self.backend.classify_active_turn_input(
-                text,
-                context=self._active_turn_input_context(),
-            )
+            intent = await self.backend.classify_active_turn_input(text, context=context)
         except Exception as error:
             await self._add_message(_format_error_text(str(error)), role="error")
             intent = FEEDBACK_OR_CORRECTION
+        if self._client_closing:
+            return
+        # Never let a late classification confirm or interrupt a different wait.
+        if self._interrupting or self._wait_answered() or wait != self._wait_identity() or not self._has_active_wait():
+            if intent == CONFIRM_CURRENT_WAIT or wait[0] != self._work_plan_thread_id:
+                await self._add_message("原等待已变化，这条输入未发送。", role="error")
+            else:
+                self._pre_echoed_queue_messages.append(text)
+                self._enqueue_user_message(Intervention(text))
+                self._schedule_queue_drain()
+            return
         if intent == CONFIRM_CURRENT_WAIT:
+            generation = self._claim_wait_reply()
             self._set_status("已收到输入，正在继续")
-            await self._confirm_active_wait(text)
+            await self._confirm_active_wait(text, generation)
             return
         self._set_status("已收到反馈，正在介入")
-        if pre_echoed:
-            await self._intervene_with_pre_echoed_input(text)
-        else:
-            self._enqueue_user_message(text)
-            self._cancel_or_interrupt() if self._busy else self._schedule_queue_drain()
+        await self._intervene_with_pre_echoed_input(text)
 
     async def _submit_during_active_turn(self, text: str) -> None:
         try:
@@ -1167,74 +1393,62 @@ class AICTextualApp(App[None]):
         self._set_status("正在拒绝审批")
         self._schedule_queue_drain()
 
-    async def _cancel_active_wait_from_escape(self) -> None:
-        await self._add_message("Esc 已请求停止当前等待。", role="meta")
-        self._set_status("正在停止等待")
+    async def _cancel_active_wait_from_escape(self, generation: int) -> None:
         try:
-            async for event in self.backend.confirm_active_wait("停止"):
-                await self._handle_client_event(event)
-        except Exception as error:
-            await self._add_message(_format_error_text(str(error)), role="error")
-            self._set_status("停止等待失败")
-            return
-        await self._refresh_backend_status()
+            await self._add_message("Esc 已请求停止当前等待。", role="meta")
+            if generation == self._wait_sequence:
+                self._set_status("正在停止等待")
+                await self._confirm_active_wait("停止", generation, stopping=True)
+        finally:
+            self._escape_decision = None
+            self._render_status()
 
-    async def _confirm_active_wait(self, text: str) -> None:
-        saw_error = False
+    async def _confirm_active_wait(self, text: str, generation: int, *, stopping: bool = False) -> None:
+        failure = ""
         try:
             async for event in self.backend.confirm_active_wait(text):
                 if event.kind == "error":
-                    saw_error = True
+                    failure = "输入未被接收"
                 await self._handle_client_event(event)
         except Exception as error:
             await self._add_message(_format_error_text(str(error)), role="error")
-            self._set_status("输入处理失败")
+            failure = "输入处理失败"
+        if generation != self._wait_sequence:
             return
-        if saw_error:
-            self._set_status("输入未被接收")
+        if failure:
+            self._answered_wait = None
+            self._set_status("停止等待失败" if stopping else failure)
             return
         await self._refresh_backend_status()
 
     async def _intervene_with_pre_echoed_input(self, text: str) -> None:
-        self._pre_echoed_queue_messages.append(text)
+        if self._client_closing:
+            return
+        if self._interrupting:
+            self._pre_echoed_queue_messages.append(text)
+            self._enqueue_user_message(text)
+            return
+        self._pre_echoed_queue_messages.appendleft(text)
         self._queue.appendleft(text)
         self._sync_queue_panel()
-        self._set_status("正在介入")
-        if self._busy:
-            await self._interrupt_active_turn()
-            return
-        try:
-            event = await self.backend.interrupt()
-            wait_for_idle = getattr(self.backend, "wait_for_idle_after_interrupt", None)
-            if callable(wait_for_idle):
-                await wait_for_idle()
-        except Exception as error:
-            await self._add_message(_format_error_text(str(error)), role="error")
-            self._set_status("中断失败")
-            return
-        if event.kind == "interrupted":
-            await self._add_message(
-                _format_interruption_text(event.text, queued_count=1, intervention_text=text),
-                role="meta",
-            )
-        else:
-            await self._handle_client_event(event)
-        await self._refresh_backend_status()
-        self._schedule_queue_drain()
+        await self._interrupt_active_turn()
 
     async def _drain_queue(self) -> None:
         self._drain_scheduled = False
+        self._invalidate_image_paste()
         self._busy = True
         drain_task = asyncio.current_task()
         try:
             while self._queue and not self._client_closing:
+                await self._interrupt_done.wait()
+                if self._client_closing or self._editing_queue():
+                    break
                 messages = self._take_queued_messages()
                 if not messages:
                     continue
                 message = "\n\n".join(messages)
-                if not self._consume_pre_echoed_queue_message(message):
-                    await self._add_message(message, role="user")
-                turn_task = asyncio.create_task(self._run_turn(message), name="agent-turn")
+                echo = not self._consume_pre_echoed_queue_message(message)
+                turn_task = asyncio.create_task(self._run_turn(message, echo=echo), name="agent-turn")
                 self._active_turn_task = turn_task
                 try:
                     await turn_task
@@ -1260,60 +1474,102 @@ class AICTextualApp(App[None]):
             self._stop_thinking_indicator()
             self._set_status("等待人工确认" if self._backend_status.get("pending_approval") else "就绪")
 
-    async def _interrupt_active_turn(self) -> None:
-        self._interrupting = True
-        queued_count, intervention_text = self._promote_queue_for_intervention()
-        active_turn_id = self._active_turn_id
-        if active_turn_id is not None:
-            self._suppressed_turn_ids.add(active_turn_id)
-        active_turn_task = self._active_turn_task
-        self._stop_thinking_indicator()
-        self._finalize_current_assistant()
-        self._mark_active_tools_interrupted()
-        self._set_status("正在介入" if intervention_text else "正在中断")
-        try:
-            event = await self.backend.interrupt()
-        except Exception as error:
-            await self._add_message(_format_error_text(str(error)), role="error")
-            self._set_status("中断失败")
+    async def _interrupt_active_turn(self, target: InterruptTarget | None = None) -> None:
+        if self._client_closing:
             return
-        finally:
-            self._interrupting = False
+        if target is None:
+            if self._interrupting:
+                return
+            target = self._claim_interrupt()
+        self._set_status("正在介入" if target.count else "正在中断")
         try:
-            if event.kind == "interrupted":
-                await self._add_message(
-                    _format_interruption_text(event.text, queued_count=queued_count, intervention_text=intervention_text),
-                    role="meta",
-                )
-            else:
-                await self._handle_client_event(event)
+            try:
+                event = await self.backend.interrupt()
+                if event.kind == "interrupted" and target.task is None:
+                    wait_for_idle = getattr(self.backend, "wait_for_idle_after_interrupt", None)
+                    if callable(wait_for_idle):
+                        await wait_for_idle()
+            except Exception as error:
+                await self._add_message(_format_error_text(str(error)), role="error")
+                self._set_status("中断失败")
+                return
+            if self._client_closing:
+                return
+            if event.kind != "interrupted":
+                await self._add_message(event.text or "未收到中断确认", role="error")
+                self._set_status("中断失败")
+                return
+
+            # Let an in-flight mount commit before retiring its tool or reply.
+            async with self._transcript_lock:
+                if self._client_closing:
+                    return
+                if target.turn_id is not None:
+                    self._suppressed_turn_ids.add(target.turn_id)
+                queued_count, intervention_text = self._promote_queue_for_intervention(target.count)
+                self._stop_thinking_indicator()
+                self._finalize_current_assistant()
+                self._mark_active_tools_interrupted()
+            if target.task is not None and not target.task.done():
+                target.task.cancel()
+            await self._add_message(
+                _format_interruption_text(event.text, queued_count=queued_count, intervention_text=intervention_text),
+                role="meta",
+            )
             await self._refresh_backend_status()
-            if active_turn_task is not None and not active_turn_task.done():
-                active_turn_task.cancel()
             self._set_status(f"已介入 {queued_count} 条" if intervention_text else "就绪")
         finally:
-            self._interrupting = False
+            self._interrupt_done.set()
+            self._render_status()
+        if self._queue and not self._busy:
+            self._schedule_queue_drain()
 
-    async def _run_turn(self, message: str) -> None:
+    async def _run_turn(self, message: str, *, echo: bool = False) -> None:
+        self._last_progress = None
         self._turn_sequence += 1
         turn_id = self._turn_sequence
         self._active_turn_id = turn_id
         self._turn_started_at = monotonic()
         self._current_assistant = None
         self._active_summary = TurnSummary(message=message)
+        rejecting = self._escape_decision is EscapeOperation.REJECT and _is_approval_command(message)
         self._start_thinking_indicator("正在思考")
         try:
             if self._client_closing:
                 return
+            # The cancellable turn owns the echo too. Esc during a slow mount
+            # must settle before the backend can receive this message.
+            if echo:
+                await self._add_message(message, role="user")
+            await self._interrupt_done.wait()
+            if self._client_closing or turn_id in self._suppressed_turn_ids:
+                return
             stream = self.backend.stream(message)
             async with aclosing(stream):
                 async for client_event in stream:
+                    if self._interrupting:
+                        await self._interrupt_done.wait()
                     if turn_id in self._suppressed_turn_ids or self._client_closing:
                         continue
+                    # The backend emits the old approval snapshot and turn/start
+                    # before dispatching /reject. Neither confirms the decision.
+                    if rejecting and not (
+                        client_event.kind == "status"
+                        or (client_event.kind == "context_updated" and client_event.data.get("pending_approval"))
+                        or (client_event.kind == "activity" and (
+                            client_event.data.get("source_kind") == "context_updated"
+                            or (client_event.data.get("source_kind") == "turn" and client_event.data.get("phase") == "start")
+                        ))
+                    ):
+                        # The rejection has reached the backend. Its continuation
+                        # must be interruptible even if the model is still busy.
+                        self._escape_decision = None
+                        rejecting = False
                     await self._handle_client_event(client_event)
         except asyncio.CancelledError:
             raise
         except Exception as error:
+            await self._interrupt_done.wait()
             if turn_id not in self._suppressed_turn_ids:
                 await self._handle_client_event(
                     ClientEvent(
@@ -1322,10 +1578,19 @@ class AICTextualApp(App[None]):
                     )
                 )
         finally:
+            if self._interrupting and turn_id not in self._suppressed_turn_ids:
+                try:
+                    await self._interrupt_done.wait()
+                except asyncio.CancelledError:
+                    if turn_id not in self._suppressed_turn_ids:
+                        raise
+            if rejecting:
+                self._escape_decision = None
             summary = self._active_summary
             if summary is not None and turn_id not in self._suppressed_turn_ids:
                 await self._emit_turn_summary(summary)
             self._active_summary = None
+            self._last_progress = None
             self._suppressed_turn_ids.discard(turn_id)
             if self._active_turn_id == turn_id:
                 self._active_turn_id = None
@@ -1340,6 +1605,7 @@ class AICTextualApp(App[None]):
             self._start_thinking_indicator(event.text or "正在处理")
             return
         if event.kind == "context_updated":
+            self._status_revision += 1
             self._backend_status = dict(event.data)
             self._sync_work_plan_from_status()
             self._render_status()
@@ -1349,8 +1615,19 @@ class AICTextualApp(App[None]):
             self._work_plan.update_plan(
                 event.data.get("items"), summary=event.data.get("summary", ""), goal=event.data.get("goal"),
             )
-            progress = await self._add_message(self._work_plan.progress(), role="activity")
-            progress.add_class("work-progress")
+            text = self._work_plan.progress()
+            progress = self._last_progress
+            if progress is None:
+                progress = await self._add_message(text, role="activity")
+                progress.add_class("work-progress")
+                self._last_progress = progress
+            else:
+                # Only the display is compacted. Keep every update in /export.
+                self._transcript_records.append(("activity", text))
+                if progress.text != text:
+                    progress.text = text
+                    progress.update(progress._renderable())
+                    self._transcript.note_output()
             return
         if event.kind == "activity":
             if _should_record_activity_event(event):
@@ -1365,6 +1642,7 @@ class AICTextualApp(App[None]):
         if event.kind == "assistant_delta":
             self._record_turn_event(event)
             self._pause_thinking_indicator()
+            self._last_progress = None
             if self._current_assistant is None:
                 self._current_assistant = await self._add_message("", role="assistant", streaming=True)
                 self._current_assistant_record_index = len(self._transcript_records) - 1
@@ -1377,16 +1655,17 @@ class AICTextualApp(App[None]):
             self._finalize_current_assistant()
             self._stop_thinking_indicator()
             return
-        if event.kind == "tool_started":
-            self._record_turn_event(event)
-            self._start_thinking_indicator("正在" + tool_action(_tool_event_name(event)))
-            await self._handle_tool_event(event)
-            return
-        if event.kind == "tool_finished":
+        if event.kind in ("tool_started", "tool_finished"):
             self._record_turn_event(event)
             await self._handle_tool_event(event)
-            active = next(iter(self._active_tools), None)
-            self._start_thinking_indicator("正在" + tool_action(active) if active else "正在思考")
+            # Calls of the same name share a queue, but can straddle other tools.
+            active = min(
+                self._active_tools, key=lambda name: self._active_tools[name][0][1].record_index,
+                default=None,
+            )
+            label = "正在" + tool_action(active) if active else "正在思考"
+            if not self._thinking or self._status_message != label:
+                self._start_thinking_indicator(label)
             return
         if event.kind == "system_output":
             verification = event.data.get("verification")
@@ -1412,6 +1691,9 @@ class AICTextualApp(App[None]):
             await self._add_message(event.text or _format_artifact_event(event), role="artifact")
             return
         if event.kind == "approval_requested":
+            # Two successive requests may use exactly the same prompt.
+            self._wait_sequence += 1
+            self._status_revision += 1
             self._expire_approval_choice()
             self._record_turn_event(event)
             self._stop_thinking_indicator()
@@ -1459,8 +1741,11 @@ class AICTextualApp(App[None]):
                 markdown=self._transcript.markdown if role == "assistant" else None,
             )
             self._welcome.display = False
-            await self._transcript.append_block(block, incoming=incoming and role != "user")
+            ordinal = await self._transcript.append_block(block, incoming=incoming and role != "user")
+            if role in ("user", "assistant"):
+                self._message_locations.append((len(self._transcript_records), ordinal))
             self._last_tool = None
+            self._last_progress = None
             self._transcript_records.append((role, text))
             self._welcome.display = False
             return block
@@ -1481,11 +1766,13 @@ class AICTextualApp(App[None]):
     def _finalize_current_assistant(self) -> None:
         if self._current_assistant is not None:
             self._current_assistant.finalize()
+            self._transcript.finalized(self._current_assistant)
         self._current_assistant = None
         self._current_assistant_record_index = None
 
     async def _handle_tool_event(self, event: ClientEvent) -> None:
         async with self._transcript_lock:
+            self._last_progress = None
             name = _tool_event_name(event)
             pending = self._active_tools.get(name)
             if event.kind == "tool_finished" and pending:
@@ -1493,6 +1780,8 @@ class AICTextualApp(App[None]):
                 if not pending:
                     del self._active_tools[name]
                 block.finish(call, event, show_details=self._show_tool_details)
+                if not block.running:
+                    self._transcript.finalized(block)
                 self._transcript.note_output()
                 self._update_tool_record(call)
                 return
@@ -1500,7 +1789,7 @@ class AICTextualApp(App[None]):
             block = self._last_tool
             call = ToolCall(event, len(self._transcript_records))
             self._tool_calls.append(call)
-            self._transcript_records.append(("tool", _format_tool_event(event, show_details=self._show_tool_details)))
+            self._transcript_records.append(("tool", call.record(self._show_tool_details)))
             if block is None or block.tool_name != name:
                 block = ToolBlock([call], show_details=self._show_tool_details)
                 self._last_tool = block
@@ -1513,7 +1802,7 @@ class AICTextualApp(App[None]):
                 self._active_tools.setdefault(name, deque()).append((block, call))
 
     def _update_tool_record(self, call: ToolCall) -> None:
-        text = _format_tool_event(call.event, show_details=self._show_tool_details)
+        text = call.record(self._show_tool_details)
         self._transcript_records[call.record_index] = ("tool", text)
 
     def _mark_active_tools_interrupted(self) -> None:
@@ -1523,6 +1812,8 @@ class AICTextualApp(App[None]):
                     "tool_finished", title=name, text="已中断", data={"phase": "failed", "ok": False},
                 )
                 block.finish(call, event, show_details=self._show_tool_details)
+                if not block.running:
+                    self._transcript.finalized(block)
                 self._update_tool_record(call)
         self._active_tools.clear()
 
@@ -1579,28 +1870,75 @@ class AICTextualApp(App[None]):
         if summary.verification_result or not summary.has_visible_work():
             return
         text = _format_turn_summary(summary)
-        if summary.assistant_chars:
+        pending = self._backend_status.get("pending_approval")
+        if summary.assistant_chars or (summary.approvals and pending) or self._summary_repeats_output(summary):
             self._transcript_records.append(("summary", text))
         else:
             await self._add_message(text, role="summary")
 
-    def _promote_queue_for_intervention(self) -> tuple[int, str]:
-        if not self._queue:
+    def _summary_repeats_output(self, summary: TurnSummary) -> bool:
+        # Keep the fallback for mixed turns, unfinished calls and resumed waits.
+        if any((summary.approvals, summary.activities, summary.plan_events, summary.files,
+                summary.diffs, summary.artifacts, summary.tools_failed, self._active_tools)):
+            return False
+        if summary.errors:
+            return not (summary.tools_started or summary.tools_done)
+        return bool(summary.tools_done) and not self._backend_status.get("pending_approval")
+
+    def _promote_queue_for_intervention(self, count: int | None = None) -> tuple[int, str]:
+        count = len(self._queue) if count is None else count
+        if not count:
             return 0, ""
-        messages = [message.strip() for message in self._queue if message.strip()]
-        self._queue.clear()
-        if not messages:
-            self._sync_queue_panel()
-            return 0, ""
-        intervention_text = "\n\n".join(messages)
-        self._queue.appendleft(intervention_text)
+        messages = [self._queue.popleft() for _ in range(count)]
+        intervention_text = "\n\n".join(message.strip() for message in messages if message.strip())
+        if intervention_text:
+            self._queue.appendleft(Intervention(intervention_text))
         self._sync_queue_panel()
         return len(messages), intervention_text
 
     def _enqueue_user_message(self, text: str) -> None:
         self._queue.append(text)
         self._sync_queue_panel()
-        self._set_status(f"排队 {len(self._queue)} 条")
+
+    def _image_command_pending(self) -> bool:
+        # A queued /image attaches to the following input only when executed.
+        current = self._active_summary.message if self._active_summary else ""
+        return any(line.lstrip().lower().split(maxsplit=1)[:1] == ["/image"] for line in (current, *self._queue))
+
+    def action_show_queue(self) -> None:
+        if self._queue and self.screen is self.default_screen:
+            self.query_one(Composer).focus()
+            panel = QueuePanel(list(self._queue))
+
+            def resume_edit(_: None) -> None:
+                if panel.editing is not None and self._queue:
+                    self._schedule_queue_drain()
+
+            self.push_screen(panel, resume_edit)
+
+    def _editing_queue(self) -> bool:
+        return isinstance(self.screen, QueuePanel) and self.screen.editing is not None
+
+    def can_edit_queued(self, message: str) -> bool:
+        return (
+            isinstance(message, QueuedPrompt) and not self._client_closing and not self._interrupting
+            and not self._backend_status.get("pending_approval") and not self._backend_status.get("pending_attachments")
+            and any(item is message for item in self._queue)
+        )
+
+    def change_queued(self, message: QueuedPrompt, replacement: str | None) -> bool:
+        # No await between rechecking identity and changing the live queue.
+        if not self.can_edit_queued(message):
+            return False
+        index = next(i for i, item in enumerate(self._queue) if item is message)
+        if replacement is None:
+            del self._queue[index]
+        elif QueuedPrompt.accepts(replacement):
+            self._queue[index] = QueuedPrompt(replacement)
+        else:
+            return False
+        self._sync_queue_panel()
+        return True
 
     def _take_queued_messages(self) -> list[str]:
         messages: list[str] = []
@@ -1609,9 +1947,9 @@ class AICTextualApp(App[None]):
             if not first.strip():
                 continue
             messages.append(first)
-            if _is_command_input(first):
+            if isinstance(first, Intervention) or _is_command_input(first):
                 break
-            while self._queue and not _is_command_input(self._queue[0]):
+            while self._queue and not isinstance(self._queue[0], Intervention) and not _is_command_input(self._queue[0]):
                 next_message = self._queue.popleft()
                 if next_message.strip():
                     messages.append(next_message)
@@ -1631,10 +1969,14 @@ class AICTextualApp(App[None]):
             return False
 
     def _schedule_queue_drain(self) -> None:
-        if self._busy or self._drain_scheduled:
+        if self._busy or self._drain_scheduled or self._client_closing or self._interrupting:
             return
         self._drain_scheduled = True
         self.run_worker(self._drain_queue(), name="agent-turns", exclusive=True)
+
+    def action_show_shortcuts(self) -> None:
+        if self.screen is self.default_screen:
+            self.push_screen(ShortcutPanel())
 
     def action_preview_images(self) -> None:
         files = self._backend_status.get("pending_image_files")
@@ -1732,23 +2074,33 @@ class AICTextualApp(App[None]):
             # A resumed wait may arrive as a status snapshot without a new event.
             wait_type = wait.get("wait_type", "")
             if switched or notice.wait_key != (wait_type, wait["prompt"]):
+                self._wait_sequence += 1
                 prompt = _format_approval_text(wait["prompt"], approval_kind="active_wait", wait_type=wait_type)
                 notice.set_request(prompt, {
                     "approval_kind": "active_wait", "wait_prompt": wait["prompt"], "wait_type": wait_type,
                 })
                 self._sync_composer_height()
         elif notice.display and (switched or notice.waiting or not self._is_tool_approval_pending()):
+            self._wait_sequence += 1
             notice.set_request()
             self._sync_composer_height()
         self._sync_welcome()
+        if not self._has_active_wait():
+            self._answered_wait = None
         if switched or not self._can_choose_approval():
             self._expire_approval_choice()
         if switched:
-            if isinstance(self.screen, ImagePathPanel):
+            self._invalidate_image_paste()
+            # A pending submission from the old thread is no longer editable.
+            self._queue = deque(str(item) if isinstance(item, QueuedPrompt) else item for item in self._queue)
+            if isinstance(self.screen, (ImagePathPanel, QueuePanel)):
                 self.screen.dismiss()
             self._prompt_history.clear()
             self.query_one(Composer).history.clear()
-            if isinstance(self.screen, SearchPanel) and self.screen.history:
+            self._message_locations = []
+            self._last_progress = None
+            self._transcript.cancel_jump()
+            if isinstance(self.screen, SearchPanel) and (self.screen.history or self.screen.find):
                 self.screen.dismiss()
         if thread_id:
             self._work_plan_thread_id = thread_id
@@ -1763,6 +2115,9 @@ class AICTextualApp(App[None]):
     def _sync_queue_panel(self) -> None:
         try:
             self.query_one("#pending_queue_panel", PendingQueuePanel).update_queue(list(self._queue))
+            if isinstance(self.screen, QueuePanel):
+                self.screen.queue_changed()
+            self._render_status()
             self._sync_composer_height()
         except NoMatches:
             return
@@ -1800,10 +2155,16 @@ class AICTextualApp(App[None]):
         }
 
     async def _refresh_backend_status(self) -> None:
+        # A concurrent refresh, context change or approval supersedes this read.
+        self._status_revision += 1
+        revision = self._status_revision
         try:
-            self._backend_status = await self.backend.status_snapshot()
+            snapshot = await self.backend.status_snapshot()
         except Exception:
             return
+        if not self.is_running or self._client_closing or revision != self._status_revision:
+            return
+        self._backend_status = snapshot
         self._sync_work_plan_from_status()
         self._render_status()
 
@@ -1823,22 +2184,27 @@ class AICTextualApp(App[None]):
         palette = self._palette()
         if palette.commands == APPROVAL_CHOICES:
             composer.placeholder = "选择整批操作，Enter 填入命令"
-        elif self.size.width < 48:
-            composer.placeholder = "/ 命令 · Enter 发送"
+        elif self.size.width < 36:
+            composer.placeholder = "/ 命令 · F1 帮助"
+        elif self.size.width < 58:
+            composer.placeholder = "/ 命令 · Enter 发送 · F1 帮助"
         else:
-            composer.placeholder = "/ 命令 · Enter 发送 · Shift+Enter 换行"
+            composer.placeholder = "/ 命令 · Enter 发送 · Shift+Enter 换行 · F1 帮助"
         palette.set_visible_rows(max(1, min(COMMAND_PALETTE_VISIBLE_ROWS, available - 1)))
         available -= len(palette.visible_commands())
         lines = min(composer.wrapped_document.height, available, COMPOSER_MAX_LINES)
         composer.styles.height = max(COMPOSER_MIN_LINES, lines)
+        self.call_after_refresh(self._sync_input_cursor)
 
     def _sync_command_palette(self) -> None:
         try:
             composer = self.query_one("#composer", Composer)
         except NoMatches:
             return
-        if self._approval_draft and not _is_approval_command(composer.text):
-            # Removing a prefilled command also discards its undo transaction.
+        if self._is_tool_approval_pending() and _is_approval_command(composer.text):
+            self._approval_draft = True
+        elif self._approval_draft and not _is_approval_command(composer.text):
+            # Removing a decision also discards its undo transaction.
             composer.history.clear()
             self._approval_draft = False
             self._approval_expired = False
@@ -1893,6 +2259,7 @@ class AICTextualApp(App[None]):
         return (
             self._is_tool_approval_pending() and not self._busy and not self._backend_status.get("busy")
             and not self._queue and not self._drain_scheduled and not self._interrupting
+            and self._escape_decision is None
         )
 
     def _expire_approval_choice(self) -> None:
@@ -1900,10 +2267,11 @@ class AICTextualApp(App[None]):
             self.screen.dismiss()
         if self._palette().commands == APPROVAL_CHOICES:
             self._hide_command_palette()
-        if self._approval_draft:
+        composer = self.query_one(Composer)
+        if self._approval_draft or (self._is_tool_approval_pending() and _is_approval_command(composer.text)):
+            self._approval_draft = True
             self._approval_expired = True
-            composer = self.query_one(Composer)
-            if composer.text.strip() in {"/approve", "/reject"}:
+            if composer.text.strip().lower() in {"/approve", "/reject"}:
                 composer.load_text("")
 
     def _hide_command_palette(self) -> None:
@@ -1943,6 +2311,28 @@ class AICTextualApp(App[None]):
         _move_composer_cursor_to_end(composer)
         self._sync_composer_height()
         self._hide_command_palette()
+
+    def _open_message_search(self) -> None:
+        locations = self._message_locations
+
+        def find(query: str) -> Iterator[MessageHit]:
+            for record, ordinal in reversed(locations):
+                if locations is not self._message_locations:
+                    return
+                role, text = self._transcript_records[record]
+                pos = text.casefold().find(query) if query else 0
+                if pos < 0 or not text:
+                    continue
+                start = max(0, pos - 6)
+                snippet = ("…" if start else "") + text[start:start + 180].replace("\n", " ")
+                speaker = "你" if role == "user" else "助手"
+                yield MessageHit(ordinal, f"{ordinal + 1} {speaker}  {snippet}")
+
+        def accept(hit: MessageHit | None) -> None:
+            if hit is not None and locations is self._message_locations:
+                self._transcript.reveal_message(hit.ordinal)
+
+        self.push_screen(SearchPanel([], find=find), accept)
 
     def _open_search(self, *, history: bool) -> None:
         if history:
@@ -2053,15 +2443,37 @@ class AICTextualApp(App[None]):
             return True
         return False
 
-    async def _paste_from_clipboard(self, composer: Composer) -> None:
+    async def _paste_from_clipboard(self, composer: Composer, sequence: int | None) -> None:
         self._log_composer_input_debug("clipboard_image_probe_start", composer_text=_text_debug_payload(composer.text))
         if self._busy:
             self._set_status("AI 正在处理，图片请在当前回复结束后粘贴")
             await self._add_message("当前 AI 正在处理，图片请在回复结束后再粘贴。", role="meta")
             return
+        revision = self._image_paste_revision
+        draft, selection = composer.text, composer.selection
+
+        def current() -> bool:
+            return (
+                revision == self._image_paste_revision and not self._client_closing
+                and not self._busy and not self._drain_scheduled and not self._queue
+                and self.screen is self.default_screen and composer.has_focus
+                and composer.text == draft and composer.selection == selection
+            )
+
+        def check_source() -> None:
+            windows_clipboard.check_sequence(sequence)
+
         try:
-            placeholders = await self.backend.attach_clipboard_images()
+            commit = await self.backend.prepare_clipboard_images(check_source)
+            if not current():
+                return
+            check_source()
+            # Commit and insert in a single event-loop step. A stale probe must
+            # never register an attachment for the next message.
+            placeholders = commit()
         except Exception as error:
+            if not current():
+                return
             self._log_composer_input_debug("clipboard_image_probe_error", error=type(error).__name__)
             await self._add_message(str(error), role="error")
             return
@@ -2105,6 +2517,7 @@ class AICTextualApp(App[None]):
             self._current_assistant = None
             self._current_assistant_record_index = None
             self._last_tool = None
+            self._last_progress = None
             self._active_tools.clear()
             self._tool_calls.clear()
             if self._active_summary is not None:
@@ -2113,6 +2526,9 @@ class AICTextualApp(App[None]):
                     message=self._active_summary.message,
                     verification_result=self._active_summary.verification_result,
                 )
+            self._message_locations = []
+            if isinstance(self.screen, SearchPanel) and self.screen.find:
+                self.screen.dismiss()
             self._transcript_records.clear()
             self._pre_echoed_queue_messages.clear()
             await self._transcript.clear_blocks()
@@ -2148,6 +2564,14 @@ class AICTextualApp(App[None]):
         width = self.size.width - 2
         if _terminal_cell_width("  ".join(parts)) + (8 if data.get("pending_attachments") else 0) > width:
             parts = ["Tab" if part == "Tab 选择" else part for part in parts]
+        if operation and _terminal_cell_width(" ".join(parts)) > width:
+            remaining = width - _terminal_cell_width(" ".join(parts[1:])) - 1
+            if remaining > 0:
+                short = Text(parts[0])
+                short.truncate(remaining, overflow="ellipsis")
+                parts[0] = short.plain
+            else:
+                return parts[-1]
         if count := data.get("pending_attachments"):
             label = f"图片 {count}"
             if _terminal_cell_width("  ".join(parts + [label + " · F3 预览"])) <= width:
@@ -2178,7 +2602,12 @@ class AICTextualApp(App[None]):
             timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             path = self.project_root / ".keygen" / "client-exports" / f"transcript-{timestamp}.md"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(_format_transcript_markdown(self._transcript_records), encoding="utf-8")
+        records = self._transcript_records.copy()
+        # A locally expanded group may be clipped even with /details off.
+        for call in self._tool_calls:
+            if call.preview is not None and call.preview != call.full_detail:
+                records[call.record_index] = ("tool", call.detail())
+        path.write_text(_format_transcript_markdown(records), encoding="utf-8")
         return path
 
     def _write_last_assistant_message(self, arg: str) -> Path:
@@ -2209,6 +2638,7 @@ class AICTextualApp(App[None]):
 
     async def _close_client(self) -> None:
         self._client_closing = True
+        self._interrupt_done.set()
         self._queue.clear()
         await self.backend.close()
 
@@ -2424,7 +2854,9 @@ def _format_tool_event(event: ClientEvent, *, show_details: bool) -> str:
     if not show_details:
         if not summary:
             return header
-        return f"{header} {_single_line_preview(summary, limit=MAX_COMPACT_EVENT_CHARS)}"
+        # Only the visible tool row is clipped. Keep the full event summary
+        # for export, including errors that follow long output paths.
+        return f"{header} {summary}"
     detail_lines = [header]
     if summary:
         detail_lines.extend(["", summary])

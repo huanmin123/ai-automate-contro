@@ -38,6 +38,56 @@ class PromptLayers(unittest.TestCase):
         actual = self.agent.client_status_snapshot()["context_window"]["last_request"]
         self.assertEqual(actual["system_tokens"], self.agent.context_budget.estimate(system, [], []).system_tokens)
 
+    def test_graph_closing_notice(self):
+        marker = "本轮图步数即将耗尽"
+        self.agent.graph_recursion_limit = 24
+        self.turn(*[choose("browser") for _ in range(5)])
+        systems = [r["messages"][0]["content"] for r in self.sent]
+        self.assertNotIn(marker, systems[0])
+        self.assertIn(marker, systems[-1])
+        preview = self.agent.summary_middleware.request_inputs
+        state = self.agent._context_state()
+        self.assertNotIn(marker, preview(dict(state, remaining_steps=7))[0].content)
+        system = preview(dict(state, remaining_steps=6))[0]
+        self.assertEqual(system.content, systems[-1])
+        actual = self.agent.client_status_snapshot()["context_window"]["last_request"]
+        self.assertEqual(actual["system_tokens"], self.agent.context_budget.estimate(system, [], []).system_tokens)
+        self.assertNotIn("remaining_steps", self.agent.graph.get_state(self.agent._graph_config()).values)
+        self.turn()
+        self.assertNotIn(marker, self.sent[-1]["messages"][0]["content"])
+
+    def test_handbook_tool_arguments(self):
+        self.turn()
+        request = self.sent[-1]
+        self.assertIn("grep_project_text 用 root_path", request["messages"][0]["content"])
+        docs = {t["function"]["name"]: t["function"]["description"] for t in request["tools"]}
+        self.assertIn("root_path", docs["grep_project_text"])
+        self.assertIn("path", docs["read_project_file_slice"])
+
+    def test_artifact_guidance_after_group_selection(self):
+        self.turn(("select_tool_groups", {"groups": ["execution", "evidence"]}))
+        request = self.sent[-1]
+        core = request["messages"][0]["content"]
+        self.assertIn("产物核对用 evidence", core)
+        self.assertIn("旧文件", core)
+        docs = {t["function"]["name"]: t["function"]["description"] for t in request["tools"]}
+        self.assertIn("result.plan_path", docs["run_plan"])
+        self.assertIn("relative_path", docs["read_output_artifact"])
+
+    def test_browser_session_guidance(self):
+        self.turn(("select_tool_groups", {"groups": ["plan", "execution"]}))
+        core = self.sent[-1]["messages"][0]["content"]
+        self.assertIn('["browser","plan","execution"]', core)
+        self.assertNotIn("open_browser.name", core)
+        self.assertNotIn("常用浏览器字段", core)
+        self.assertIn("仅在结果已核实且没有未决事项时", core)
+        self.turn(choose("browser"))
+        browser = self.sent[-1]["messages"][0]["content"]
+        self.assertIn("open_browser.name", browser)
+        self.assertIn('"browser":"orders"', browser)
+        self.assertIn("常用浏览器字段", browser)
+        self.assertIn("output.as", browser)
+
     def test_switch_reopen_and_compress(self):
         self.turn(choose("browser"))
         self.assert_layer(BROWSER_INSTRUCTIONS, DESKTOP_INSTRUCTIONS)

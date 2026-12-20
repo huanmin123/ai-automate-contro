@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Annotated, Any, get_args
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import wrap_model_call
-from langchain.agents.middleware.types import ModelRequest, ModelResponse
+from langchain.agents.middleware.types import ModelRequest, ModelResponse, PrivateStateAttr
+from langgraph.managed import RemainingSteps
 from langchain_core.messages import SystemMessage
 from typing_extensions import NotRequired
 
@@ -20,6 +21,8 @@ from ai_automate_contro.ai.work_plan import (
 
 
 class AITerminalState(AgentState):
+    # LangGraph expects the managed marker last. Keep it out of both public schemas.
+    remaining_steps: Annotated[int, PrivateStateAttr, *get_args(RemainingSteps)[1:]]
     active_tool_groups: NotRequired[list[str]]
     current_plan_path: NotRequired[str]
     current_debug_workspace: NotRequired[str]
@@ -215,6 +218,8 @@ def context_update_from_tool_result(
     update: dict[str, str] = {}
     if tool_name == "update_work_plan":
         return {}
+    if tool_name == "read_output_artifact" and result.get("ok") is False:
+        return {}
     for key in ("plan_path", "output_dir", "workspace"):
         _capture_context_value(update, key, arguments.get(key))
         _capture_context_value(update, key, result.get(key))
@@ -237,6 +242,8 @@ def context_update_from_tool_result(
 
     nested_result = result.get("result")
     if isinstance(nested_result, dict):
+        if tool_name == "run_debug_plan" and result.get("ok") is True:
+            _capture_context_value(update, "plan_path", nested_result.get("plan_path"))
         _capture_context_value(update, "output_dir", nested_result.get("output_dir"))
         _capture_context_value(update, "workspace", nested_result.get("workspace"))
 
