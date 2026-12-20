@@ -657,12 +657,15 @@ def desktop_input(executor: Any, step: dict[str, Any]) -> None:
                 "hotkey": replace_payload,
             }
     elif input_type == "hotkey":
+        keys = step["keys"]
+        if not isinstance(keys, list) or not keys or any(not isinstance(key, str) or not key.strip() for key in keys):
+            raise ValueError("desktop_input.hotkey keys 必须是非空字符串数组，每一项都不能是空白字符串。")
         interaction_guard = _ensure_interaction_window_active(
             session,
             action_label="desktop_input.hotkey",
             step=step,
         )
-        payload = session.backend.hotkey([str(key) for key in step["keys"]])
+        payload = session.backend.hotkey(keys)
         payload["interaction_guard"] = interaction_guard
     elif input_type == "click":
         x, y, target, resolution = _resolve_input_coordinates(session, step, action_label="click")

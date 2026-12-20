@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from typing import Any
+from uuid import uuid4
 
 from langgraph.types import Command
+
+from ai_automate_contro.ai.run_turn import current_turn, protected_turn
 
 from ai_automate_contro.ai.terminal_message_utils import (
     approval_decision_for_request,
@@ -42,14 +45,19 @@ class AITerminalApprovalMixin:
         decisions = [{"type": "reject", "message": message} for _ in interrupt_action_requests(interrupts)]
         self._resume_agent({"decisions": decisions})
 
+    @protected_turn
     def _resume_agent(self, resume_payload: dict[str, Any]) -> None:
+        self._resume_turn_id = uuid4().hex
         try:
             final_state, streamed = self._invoke_graph_streaming(Command(resume=resume_payload))
         except Exception as error:
             self._emit_error(error)
             return
+        finally:
+            self._resume_turn_id = None
         if self._print_pending_interrupt(final_state):
             return
+        current_turn.get().finished = True
         if streamed:
             return
         messages = list(final_state["messages"])

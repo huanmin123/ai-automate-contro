@@ -341,7 +341,7 @@ def _browser_input_device(
 ) -> str | None:
     raw_device = step.get("device")
     if raw_device not in (None, ""):
-        return str(raw_device) if raw_device in {"keyboard", "mouse", "scroll"} else None
+        return str(raw_device) if raw_device in ("keyboard", "mouse", "scroll") else None
     if step_type in {"press", "type"}:
         return "keyboard"
     if step_type in {"move", "click", "wheel", "tap", "swipe"}:

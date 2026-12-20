@@ -7,6 +7,7 @@ from typing import Any, Callable
 from playwright.sync_api import Browser, BrowserContext, Dialog, Download, Page, Playwright
 
 from ai_automate_contro.engine.desktop import DesktopSession
+from ai_automate_contro.engine.fill_evidence import FillRun
 from ai_automate_contro.support.logger import RunLogger
 from ai_automate_contro.engine.state import RunStateWriter
 from ai_automate_contro.support.paths import is_absolute_path_text, path_from_text
@@ -81,6 +82,7 @@ class RuntimeState:
     manual_confirmation_handler: Callable[[str], bool] | None = None
     interrupt_checker: Callable[[], bool] | None = None
     sub_plan_stack: list[Path] = field(default_factory=list)
+    fill_run: FillRun | None = None
 
     def interrupt_requested(self) -> bool:
         checker = self.interrupt_checker

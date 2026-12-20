@@ -28,6 +28,13 @@ class UserFacingArgumentParser(argparse.ArgumentParser):
         super().__init__(*args, **kwargs)
         self.add_argument("-h", "--help", action="help", default=argparse.SUPPRESS, help="显示这段帮助信息并退出。")
 
+    selected = False
+
+    def parse_known_args(self, args=None, namespace=None):
+        # argparse enters this method only on the selected subcommand.
+        self.selected = True
+        return super().parse_known_args(args, namespace)
+
     def error(self, message: str) -> None:
         raise UserFacingError(
             "命令参数不正确。",
@@ -63,18 +70,29 @@ def build_parser() -> argparse.ArgumentParser:
     ai_parser = subparsers.add_parser(
         "ai",
         help="启动 Textual AI 客户端。",
-        usage="%(prog)s [--service SERVICE] [--thread THREAD] [check|ask] ...",
-        description="不带子命令时启动 Textual AI 客户端；带 check/ask 时执行一次性 AI 诊断或脚本化请求。",
+        usage="%(prog)s [--service SERVICE] [--thread THREAD] [check|ask|recovery] ...",
+        description="不带子命令时启动 Textual AI 客户端。check/ask 用于诊断或脚本化请求，recovery 用于本地核实运行。",
     )
     ai_parser.add_argument("--service", default="default", help="配置中的 AI 服务名称。")
     ai_parser.add_argument("--thread", default="default", help="持久化 AI 会话线程 id。")
     ai_subparsers = ai_parser.add_subparsers(dest="ai_command")
+    recovery = ai_subparsers.add_parser("recovery", help="查看或核实中断的运行，输出 JSON。")
+    parser.recovery_parser = recovery
+    commands = recovery.add_subparsers(dest="recovery_command", required=True)
+    commands.add_parser("list", help="列出项目内未结运行。")
+    show = commands.add_parser("show", help="查看运行记录。")
+    show.add_argument("run_id")
+    resolve = commands.add_parser("resolve", help="仅在业务核实未生效或已补偿后解除阻断。", allow_abbrev=False)
+    resolve.add_argument("run_id")
+    resolve.add_argument("--decision", required=True, choices=("no_effect", "compensated"))
+    resolve.add_argument("--evidence", required=True, help="业务核实或补偿依据。")
     ai_check_parser = ai_subparsers.add_parser("check", help="发送真实模型请求，诊断 AI 服务连通性。")
     ai_check_parser.add_argument("--message", default="只回复 ok", help="用于诊断的测试消息。")
     ai_check_parser.add_argument("--json", action="store_true", help="以 JSON 输出诊断结果。")
     ai_check_parser.add_argument("--compact", action="store_true", help="配合 --json 输出紧凑 JSON。")
     ai_ask_parser = ai_subparsers.add_parser("ask", help="发送一条 AI 消息并等待结果。")
     ai_ask_parser.add_argument("--message", required=True, help="要发送给 AI 的用户消息。")
+    ai_ask_parser.add_argument("--acceptance-file", help="用户提交的浏览器或 Windows 桌面独立验收 JSON 文件。")
     ai_ask_parser.add_argument("--json", action="store_true", help="以 JSON 输出完整结果。")
     ai_ask_parser.add_argument(
         "--events",

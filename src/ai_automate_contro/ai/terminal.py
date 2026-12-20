@@ -5,19 +5,20 @@ import sqlite3
 import threading
 import warnings
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
+from uuid import uuid4
 
 from ai_automate_contro.ai.session_compression import install_langgraph_warning_filter
 
 install_langgraph_warning_filter()
 
 from langchain.agents import create_agent
-from langchain.agents.middleware import HumanInTheLoopMiddleware, wrap_model_call
+from langchain.agents.middleware import HumanInTheLoopMiddleware, wrap_model_call, wrap_tool_call
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
-from langchain_core.messages import AIMessageChunk, HumanMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 
 try:
     from langchain_core._api.deprecation import LangChainPendingDeprecationWarning
@@ -35,17 +36,30 @@ from ai_automate_contro.ai.image_attachments import (
     expand_messages_image_attachments_for_model,
     image_attachment_placeholder,
 )
+from ai_automate_contro.ai.acceptance import AcceptanceStream, PlanAcceptance, load_acceptance
 from ai_automate_contro.ai.langgraph_tools import build_langchain_tools
 from ai_automate_contro.ai.file_search import assert_ripgrep_available
 from ai_automate_contro.ai.session_store import current_ai_terminal_session
 from ai_automate_contro.ai.terminal_approval import AITerminalApprovalMixin
 from ai_automate_contro.ai.terminal_commands import AITerminalCommandsMixin
+from ai_automate_contro.ai.verification import VerificationCancelled, VerificationMixin
 from ai_automate_contro.ai.terminal_config import build_chat_model, load_ai_terminal_config
 from ai_automate_contro.ai.terminal_events import AITerminalEvent, AITerminalEventSink
-from ai_automate_contro.ai.session_compression import build_summarization_middleware
+from ai_automate_contro.ai.session_compression import build_summarization_middleware, count_ai_terminal_tokens
+from ai_automate_contro.ai.response_frames import observe_response
+from ai_automate_contro.ai.run_recovery import RunBlocked, latest_for_source
+from ai_automate_contro.ai.task_recovery import execution_hint
+from ai_automate_contro.ai.run_turn import RECOVERY, StreamEnd, cancel_runs, current_turn, plan_call, protected_turn, source_for
+from ai_automate_contro.ai.run_turn import RepairableArguments
+from ai_automate_contro.ai.tool_repair import MAX_CORRECTIONS, argument_errors, rejected_batch, temporary_call
+from ai_automate_contro.ai.tool_results import fold_tool_results
+from ai_automate_contro.ai.tool_groups import handle_group_call, model_tools_for_state
+from ai_automate_contro.ai.context_budget import ContextBudget, ContextWindowExceeded
 from ai_automate_contro.ai.terminal_context import (
     AITerminalState,
     build_ai_terminal_context_middleware,
+    context_system_message,
+    merge_terminal_context,
 )
 from ai_automate_contro.ai.terminal_message_utils import (
     extract_interrupts,
@@ -56,11 +70,13 @@ from ai_automate_contro.ai.terminal_message_utils import (
 from ai_automate_contro.ai.response_parsing import parse_json_response
 from ai_automate_contro.ai.prompts.terminal import build_system_prompt
 from ai_automate_contro.ai.terminal_state import AITerminalStateMixin
+from ai_automate_contro.ai.terminal_tool_registry import PROTECTED_AI_TERMINAL_TOOLS
 from ai_automate_contro.app.errors import format_error_for_terminal, is_external_ai_service_error
 
 
 SLASH_COMMAND_RE = re.compile(r"^/([A-Za-z][A-Za-z0-9_-]*)(?:\s+(.*))?$")
 BUSY_ALLOWED_COMMANDS = {"plan", "status"}
+SESSION_TOOLS = {"update_work_plan", "select_tool_groups", "read_compression_archive"}
 ASK_ONCE_CONFIRMATION_TIMEOUT_SECONDS = 1.5
 SLASH_COMMANDS: dict[str, dict[str, str]] = {
     "approve": {"method": "do_approve", "description": "批准当前等待的受保护补丁操作"},
@@ -69,6 +85,7 @@ SLASH_COMMANDS: dict[str, dict[str, str]] = {
     "plan": {"method": "do_plan", "description": "查看当前 AI 工作计划"},
     "reject": {"method": "do_reject", "description": "拒绝当前等待审批的操作"},
     "resume": {"method": "do_resume", "description": "恢复已保存的会话"},
+    "verify": {"method": "do_verify", "description": "起草并确认浏览器独立验收条件"},
     "sessions": {"method": "do_sessions", "description": "列出已保存会话"},
     "status": {"method": "do_status", "description": "查看当前线程、上下文、checkpoint 和待发送图片"},
 }
@@ -78,6 +95,7 @@ IMAGE_PLACEHOLDER_RE = re.compile(r"\[(?:图片|Image) #(\d+)\]")
 class AITerminal(
     AITerminalApprovalMixin,
     AITerminalCommandsMixin,
+    VerificationMixin,
     AITerminalStateMixin,
 ):
     def __init__(self, project_root: Path, *, service: str = "default", thread_id: str = "default") -> None:
@@ -85,6 +103,8 @@ class AITerminal(
         assert_ripgrep_available()
         self.config = load_ai_terminal_config(self.project_root, service_name=service)
         self.model_name = str(self.config.service_config["model"])
+        self.context_budget = ContextBudget.from_config(self.config.service_config)
+        self._request_budgets: dict[str, dict[str, int]] = {}
         self.graph_recursion_limit = int(self.config.service_config.get("graph_recursion_limit", 128))
         self.thread_id = thread_id
         self._current_turn_text: str | None = None
@@ -94,6 +114,7 @@ class AITerminal(
         self._ai_confirmation_lock = threading.Lock()
         self._ai_confirmation: AIConfirmationWait | None = None
         self._ask_once_mode = False
+        self._acceptance: PlanAcceptance | None = None
         self._client_event_sink_local = threading.local()
         self._client_event_sink: AITerminalEventSink | None = None
         self._approval_resume_active = False
@@ -119,7 +140,7 @@ class AITerminal(
             manual_confirmation_handler=lambda prompt: self._wait_for_ai_confirmation(prompt, wait_type="manual_confirm"),
             inspection_confirmation_handler=lambda prompt: self._wait_for_ai_confirmation(prompt, wait_type="post_run_inspection"),
             run_event_handler=self._handle_plan_run_event,
-            quality_gate_provider=self._context_state,
+            quality_gate_provider=self._quality_context,
         )
         self.model = build_chat_model(self.config.service_config, service_name=self.config.service_name)
         self.summary_middleware = build_summarization_middleware(
@@ -127,15 +148,122 @@ class AITerminal(
             project_root=self.project_root,
             thread_id_provider=lambda: self.thread_id,
         )
+        self.summary_middleware.before_summary = self._check_request_active
+
+        system_prompt = build_system_prompt()
+
+        def system_for_state(state):
+            merged = merge_terminal_context(state, self._runtime_context_state)
+            system = context_system_message(system_prompt, merged)
+            if self._acceptance is None and merged.get("current_plan_path"):
+                notice = self._run_notice(Path(merged["current_plan_path"]))
+                if notice:
+                    system = system.model_copy(update={"content": system.content + "\n\n" + notice})
+            return system
+
+        def request_inputs(state):
+            if self._acceptance is not None:
+                return self._acceptance.inputs(self.tools)
+            return system_for_state(state), model_tools_for_state(self.tools, state)
+
+        def history_view(messages, tools):
+            if any(getattr(tool, "name", None) == "read_compression_archive" for tool in tools):
+                return fold_tool_results(messages, project_root=self.project_root, thread_id=self.thread_id)
+            return messages
+
+        self.summary_middleware.cancelled = self._execution_cancelled
+        self.summary_middleware.budget = self.context_budget
+        self.summary_middleware.request_inputs = request_inputs
+        self.summary_middleware.history_view = history_view
+
+        @wrap_model_call
+        def prepare_model(request, handler):
+            turn = current_turn.get()
+            if self._execution_cancelled():
+                return ModelResponse(result=[AIMessage(content="已停止本轮执行，请核实运行结果。")])
+            acceptance = self._acceptance
+            if acceptance is not None:
+                system, tools = acceptance.inputs(request.tools)
+                request = request.override(system_message=system, tools=tools)
+            else:
+                tools = model_tools_for_state(request.tools, request.state)
+                request = request.override(tools=tools, messages=history_view(request.messages, tools))
+            if acceptance is None and turn is not None and turn.pending_plan_check:
+                self._check_plan_feedback(turn, request.state["messages"])
+            while True:
+                self._check_request_active()
+                estimate = self.context_budget.estimate(request.system_message, request.tools, request.messages)
+                estimate.check()
+                self._request_budgets[self.thread_id] = estimate.snapshot()
+                stream = AcceptanceStream() if acceptance is not None else (
+                    StreamEnd(recovery_required=turn is not None and turn.started)
+                )
+                with observe_response(self.model.root_client, stream):
+                    self._check_request_active()
+                    response = handler(request)
+                if acceptance is not None:
+                    response = acceptance.guard_response(response, stream)
+                    if turn is not None:
+                        turn.final_stop = stream.finish == "stop"
+                    return response
+                try:
+                    stream.verify(response)
+                except RepairableArguments as exc:
+                    if turn is None:
+                        raise
+                    self._record_correction(turn, str(exc), raw_calls=exc.calls)
+                    feedback = rejected_batch(exc.calls, exc.errors, raw=True)
+                    request = request.override(messages=[*request.messages, temporary_call(exc.calls), *feedback])
+                    continue
+                if turn is None:
+                    return response
+                turn.final_stop = stream.finish == "stop"
+                calls = response.result[-1].tool_calls
+                errors = argument_errors(calls)
+                if not errors:
+                    turn.pending_plan_check = any(c["name"] == "update_work_plan" for c in calls)
+                    if not turn.pending_plan_check:
+                        turn.argument_failures = 0
+                    return self._guard_work_plan(response, request.state, turn)
+                self._record_correction(turn, "\n".join(errors.values()))
+                feedback = rejected_batch(calls, errors)
+                # HITL looks at the last assistant message even for calls that
+                # already have matching results. Keep invalid approvals out of it.
+                if any(c["name"] in PROTECTED_AI_TERMINAL_TOOLS for c in calls):
+                    request = request.override(messages=[*request.messages, response.result[-1], *feedback])
+                    continue
+                return ModelResponse(result=[*response.result, *feedback])
+
+        @wrap_tool_call
+        def guard_plan_execution(request, handler):
+            if self._acceptance is not None:
+                with plan_call(request.tool_call, self.thread_id, self._execution_turn_id()):
+                    return self._acceptance.dispatch(request, handler)
+            result = handle_group_call(request, handler, self.summary_middleware)
+            if result is not None:
+                return result
+            if request.tool_call["name"] == "update_work_plan":
+                return self._call_work_plan_tool(request, handler)
+            if request.tool_call["name"] in {"run_plan", "run_debug_plan", "propose_debug_fix"}:
+                with plan_call(request.tool_call, self.thread_id, self._execution_turn_id()):
+                    message = handler(request)
+            else:
+                message = handler(request)
+            if request.tool_call["name"] in {"validate_plan", "review_plan_quality", "run_plan"}:
+                return self._advance_work_plan(request, message)
+            return message
+
         self.graph = create_agent(
             model=self.model,
             tools=self.tools,
-            system_prompt=build_system_prompt(),
+            system_prompt=system_prompt,
             state_schema=AITerminalState,
             middleware=[
-                build_ai_terminal_context_middleware(lambda: dict(self._runtime_context_state)),
+                build_ai_terminal_context_middleware(system_for_state),
                 inject_image_attachments_for_model,
                 self.summary_middleware,
+                prepare_model,
+                guard_plan_execution,
                 HumanInTheLoopMiddleware(
                     interrupt_on={
                         "apply_debug_patch_after_approval": {
@@ -147,6 +275,94 @@ class AITerminal(
             ],
             checkpointer=self.checkpointer,
         )
+
+    def _record_correction(self, turn, error: str, **details) -> None:
+        self._check_request_active()
+        turn.argument_failures += 1
+        if turn.argument_failures > MAX_CORRECTIONS:
+            hint = RECOVERY if turn.started else ""
+            self._emit_activity(
+                "工具参数纠正失败", category="tool", phase="failed",
+                source_kind="tool_argument_repair", error=error, **details,
+            )
+            raise ValueError(f"工具参数纠正 {MAX_CORRECTIONS} 次后仍失败。{error} {hint}")
+        self._emit_activity(
+            f"请模型纠正工具参数（{turn.argument_failures}/{MAX_CORRECTIONS}）",
+            category="tool", phase="start", source_kind="tool_argument_repair", error=error, **details,
+        )
+
+    def _check_plan_feedback(self, turn, messages) -> None:
+        turn.pending_plan_check = False
+        for message in reversed(messages):
+            if isinstance(message, AIMessage):
+                break
+            if isinstance(message, ToolMessage) and message.name == "update_work_plan":
+                if message.status == "error" or json.loads(message.content).get("ok") is False:
+                    self._record_correction(turn, message.content)
+                    return
+        turn.argument_failures = 0
+
+    def _guard_work_plan(self, response: ModelResponse, state: AITerminalState, turn) -> ModelResponse:
+        calls = [call for call in response.result[-1].tool_calls if call["name"] not in SESSION_TOOLS]
+        turn.business_calls += len(calls)
+        if not calls or turn.business_calls < 2:
+            return response
+        goal = state.get("work_plan_goal")
+        if (goal and goal["status"] == "active" and state.get("work_plan_items")
+                and state.get("work_plan_turn_id") == self._execution_turn_id()):
+            return response
+
+        # HITL inspects every call on the last AIMessage, even calls with a result.
+        if any(call["name"] in PROTECTED_AI_TERMINAL_TOOLS for call in calls):
+            raise ValueError("多步操作缺少本轮有效目标和工作计划，已在审批前停止，本批未执行。")
+
+        # LangGraph dispatches only calls that have no matching ToolMessage.
+        # Keep the original AIMessage so remaining session calls can run normally.
+        error = json.dumps({
+            "ok": False,
+            "error": "此调用未执行。多步任务需要本轮已保存的 active 目标和工作计划。"
+                     "请核对当前计划，必要时先调用 update_work_plan，再重新请求未执行的操作。不要重放已执行的操作。",
+        }, ensure_ascii=False)
+        rejected = [
+            ToolMessage(name=call["name"], tool_call_id=call["id"], status="error", content=error)
+            for call in calls
+        ]
+        return ModelResponse(result=[*response.result, *rejected], structured_response=response.structured_response)
+
+    def _run_notice(self, entry: Path) -> str:
+        try:
+            entry = entry.resolve()
+            record = latest_for_source(self.project_root, source_for(entry))
+        except (OSError, sqlite3.Error, RunBlocked, ValueError, KeyError, TypeError) as exc:
+            return f"无法确认当前计划的运行状态（{type(exc).__name__}: {exc}）。{RECOVERY}"
+        if record is None:
+            return ""
+        if not record["pending"]:
+            try:
+                return execution_hint(entry, record)
+            except Exception as exc:
+                return f"无法复核历史执行证据（{type(exc).__name__}: {exc}），请重新核对现场。"
+        run_id, status = record["run_id"], record["status"]
+        turn = current_turn.get()
+        if (status == "running" and turn is not None and turn.terminal is self and turn.started
+                and record["thread_id"] == self.thread_id and record["turn_id"] == self._execution_turn_id()):
+            return ""
+        return f"当前计划未决运行 run_id={run_id} status={status}。{RECOVERY}"
+
+    def _execution_turn_id(self) -> str:
+        turn = self._request_turn_id if self._current_turn_text is not None else getattr(self, "_resume_turn_id", None)
+        if not turn:
+            raise RuntimeError("当前没有执行中的终端轮次。")
+        return turn
+
+    def _execution_cancelled(self):
+        turn = current_turn.get()
+        return self._verification_cancelled() or (turn is not None and turn.cancelled())
+
+    def _check_request_active(self):
+        if self._execution_cancelled():
+            raise VerificationCancelled("本轮请求已取消。")
+
     def _emit_system_output(self, value: Any) -> None:
         self._emit_event(AITerminalEvent("system_output", text=str(value)))
 
@@ -209,9 +425,18 @@ class AITerminal(
                 local.sink = previous_sink
             self._client_event_sink = previous_fallback_sink
 
-    def run_event_turn(self, line: str, sink: AITerminalEventSink) -> bool:
+    @protected_turn
+    def run_event_turn(
+        self, line: str, sink: AITerminalEventSink, *, verification_stop: threading.Event | None = None,
+        turn_stop: threading.Event | None = None,
+    ) -> bool:
         """Run one UI client turn and emit structured events to the supplied sink."""
-        with self.client_event_sink(sink):
+        if turn_stop is not None and turn_stop.is_set():
+            return False
+        lifetime = nullcontext()
+        if verification_stop is not None or str(line).lower().startswith("/verify"):
+            lifetime = self._verification_lifetime(verification_stop or current_turn.get().stop)
+        with lifetime, self.client_event_sink(sink):
             self.emit_client_status_snapshot()
             self._emit_activity("开始处理用户请求", category="thinking", phase="start", source_kind="turn")
             should_exit = self.handle_input(line)
@@ -223,6 +448,10 @@ class AITerminal(
 
     def client_status_snapshot(self) -> dict[str, Any]:
         """Return a small UI-safe status snapshot for agent clients."""
+        try:
+            estimated_tokens = count_ai_terminal_tokens(self._current_messages())
+        except Exception:
+            estimated_tokens = None
         try:
             current_interrupts = self._current_interrupts()
             current_confirmation = self._current_ai_confirmation()
@@ -243,10 +472,13 @@ class AITerminal(
             "model": self.model_name,
             "thread_id": self.thread_id,
             "busy": self._is_agent_busy(),
+            "estimated_tokens": estimated_tokens,
+            "context_window": self._context_window_status(estimated_tokens),
             "pending_approval": pending_approval,
             "pending_approval_kind": pending_approval_kind,
             "active_wait": active_wait,
             "pending_attachments": len(self._pending_attachments),
+            "pending_image_files": [item.to_dict() for item in self._pending_attachments],
             "context_state": self._context_state(),
             "last_error": self._last_error,
         }
@@ -268,6 +500,14 @@ class AITerminal(
         raw_text = str(line)
         if not raw_text.strip():
             return False
+        if raw_text.strip().split(maxsplit=1)[0].lower() == "/verify":
+            self.do_verify(raw_text)
+            return False
+        if getattr(self, "_proposal", None) is not None and not raw_text.startswith("/"):
+            self._proposal = None
+            self._emit_system_output("验收草案已失效。这条消息未发送给模型，请重新发送。")
+            return False
+        self._proposal = None
         text = raw_text.rstrip()
         handle_confirmation = getattr(self, "_handle_ai_confirmation_reply", None)
         if callable(handle_confirmation) and handle_confirmation(text):
@@ -309,8 +549,15 @@ class AITerminal(
         self._run_agent_turn(text)
 
     def _wait_for_ai_confirmation(self, prompt: str, *, wait_type: str) -> bool:
+        interactive = getattr(self, "_verification_cancel", None)
+        if interactive is None and getattr(self, "_acceptance", None) is not None:
+            self._acceptance.blocked = f"等待人工确认 {wait_type}"
         wait = AIConfirmationWait(prompt=str(prompt), wait_type=wait_type)
+        if turn := current_turn.get():
+            wait.stop = turn.stop
         with self._ai_confirmation_lock:
+            if self._execution_cancelled():
+                return False
             if self._ai_confirmation is not None:
                 raise RuntimeError("AI 模式已有一个等待确认的 plan。")
             self._ai_confirmation = wait
@@ -318,7 +565,8 @@ class AITerminal(
         self._emit_event(
             AITerminalEvent(
                 "approval_requested",
-                text=_format_ai_confirmation_prompt(wait),
+                text=(_format_ai_confirmation_prompt(wait) if interactive is None else
+                      f"{wait.prompt}\n请在同一浏览器中操作后回复“继续”，或回复“停止”。"),
                 data={"approval_kind": "active_wait", "wait_type": wait_type, "wait_prompt": wait.prompt},
             )
         )
@@ -326,6 +574,8 @@ class AITerminal(
             wait.event.wait(timeout=ASK_ONCE_CONFIRMATION_TIMEOUT_SECONDS)
             if not wait.event.is_set():
                 wait.accepted = False
+                if turn := current_turn.get():
+                    turn.stop.set()
                 with self._ai_confirmation_lock:
                     if self._ai_confirmation is wait:
                         self._ai_confirmation = None
@@ -339,6 +589,10 @@ class AITerminal(
         with self._ai_confirmation_lock:
             if self._ai_confirmation is wait:
                 self._ai_confirmation = None
+        if not wait.accepted and (turn := current_turn.get()):
+            turn.stop.set()
+        if interactive is not None and not wait.accepted:
+            self._acceptance.blocked = f"人工确认未通过 {wait_type}"
         return bool(wait.accepted)
 
     def _handle_ai_confirmation_reply(self, text: str) -> bool:
@@ -353,18 +607,27 @@ class AITerminal(
         wait = self._current_ai_confirmation()
         if wait is None:
             return False
+        if getattr(self, "_verification_cancel", None) is not None:
+            decision = classify_ai_confirmation_reply(text)
+            with self._ai_confirmation_lock:
+                if wait is not self._ai_confirmation or wait.event.is_set() or decision == "unclear":
+                    return False
+                wait.accepted = decision == "approve"
+                if not wait.accepted:
+                    self._verification_cancel.set()
+                wait.event.set()
+            self._emit_system_output("确认：已理解为继续。" if wait.accepted else "确认：已理解为停止。")
+            return True
         decision = self._classify_ai_confirmation_reply(text, wait)
-        if decision == "approve":
-            wait.accepted = True
+        with self._ai_confirmation_lock:
+            if wait is not self._ai_confirmation or wait.event.is_set() or decision not in ("approve", "reject"):
+                return False
+            wait.accepted = decision == "approve"
+            if not wait.accepted and wait.stop is not None:
+                wait.stop.set()
             wait.event.set()
-            self._emit_system_output("确认：已理解为继续。")
-            return True
-        if decision == "reject":
-            wait.accepted = False
-            wait.event.set()
-            self._emit_system_output("确认：已理解为停止。")
-            return True
-        return False
+        self._emit_system_output("确认：已理解为继续。" if wait.accepted else "确认：已理解为停止。")
+        return True
 
     def _classify_ai_confirmation_reply(self, text: str, wait: "AIConfirmationWait") -> str:
         return self.classify_wait_confirmation_reply(text, prompt=wait.prompt, wait_type=wait.wait_type)
@@ -405,12 +668,17 @@ class AITerminal(
                     f"用户回复：{text}",
                 ),
             ]
+            self.context_budget.check_payload(messages)
             response = self.model.invoke(messages)
+            if getattr(response, "response_metadata", {}).get("finish_reason") in ("length", "content_filter"):
+                return "unclear"
             raw = message_content_to_text(getattr(response, "content", response))
             parsed = parse_json_response(raw)
             decision = str(parsed.get("decision", "")).strip().lower()
             if decision in {"approve", "reject", "unclear"}:
                 return decision
+        except ContextWindowExceeded:
+            raise
         except Exception:
             pass
         deterministic_decision = _deterministic_wait_decision(
@@ -437,6 +705,9 @@ class AITerminal(
     ) -> str:
         wait = self._current_ai_confirmation()
         if wait is not None:
+            if getattr(self, "_verification_cancel", None) is not None:
+                # Route ambiguous input back to the same wait. Only the local parser may resolve it.
+                return "confirm_current_wait"
             prompt = wait.prompt
             wait_type = wait.wait_type
         classifier_context = self._wait_classifier_context(prompt=prompt, wait_type=wait_type, client_context=context)
@@ -468,12 +739,17 @@ class AITerminal(
                     f"用户输入：{text}",
                 ),
             ]
+            self.context_budget.check_payload(messages)
             response = self.model.invoke(messages)
+            if getattr(response, "response_metadata", {}).get("finish_reason") in ("length", "content_filter"):
+                return "feedback_or_correction"
             raw = message_content_to_text(getattr(response, "content", response))
             parsed = parse_json_response(raw)
             intent = str(parsed.get("intent", "")).strip().lower()
             if intent in {"confirm_current_wait", "feedback_or_correction"}:
                 return intent
+        except ContextWindowExceeded:
+            raise
         except Exception:
             pass
         deterministic_decision = _deterministic_wait_decision(
@@ -537,11 +813,12 @@ class AITerminal(
             if self._is_agent_busy() and normalized not in BUSY_ALLOWED_COMMANDS:
                 self._emit_error("AI 正在处理上一轮请求；请等待当前回复完成。")
                 return True
-            getattr(self, method_name)(arg)
+            getattr(self, method_name)(text if normalized == "verify" else arg)
             return True
         self._emit_error(f"未知 AI 会话命令：/{command}")
         return True
 
+    @protected_turn
     def _run_agent_turn(self, text: str) -> None:
         turn_id = self._begin_agent_turn(text)
         if turn_id is None:
@@ -575,6 +852,7 @@ class AITerminal(
         self._sync_current_session_index()
         if self._print_pending_interrupt(final_state):
             return
+        current_turn.get().finished = True
         if streamed:
             return
         messages = list(final_state.get("messages", []))
@@ -582,7 +860,16 @@ class AITerminal(
         if last_message:
             self._emit_assistant_message(last_message)
 
-    def ask_once(self, text: str, event_sink: AITerminalEventSink | None = None) -> dict[str, Any]:
+    def _quality_context(self):
+        case = self._acceptance
+        if case is not None and case.quality_context is not None:
+            return dict(case.quality_context)
+        return self._context_state()
+
+    @protected_turn
+    def ask_once(
+        self, text: str, event_sink: AITerminalEventSink | None = None, *, acceptance_file: str | Path | None = None,
+    ) -> dict[str, Any]:
         """发送一条消息并等待 LangGraph agent 完成。"""
         normalized = text.strip()
         if not normalized:
@@ -590,6 +877,7 @@ class AITerminal(
         turn_id = self._begin_agent_turn(normalized)
         if turn_id is None:
             raise RuntimeError("AI 正在处理上一轮请求；请等待当前轮次结束后再使用 ai ask。")
+        self._proposal = None
         if self._current_interrupts():
             self._finish_agent_turn(turn_id)
             raise RuntimeError("AI 会话有等待审批的操作；请进入 Textual 客户端后输入 /approve 或 /reject。")
@@ -603,6 +891,9 @@ class AITerminal(
             try:
                 normalized, attachments = self._prepare_input_attachments(normalized)
                 self._set_agent_turn_text(turn_id, normalized)
+                acceptance = (load_acceptance(Path(acceptance_file), normalized, self.thread_id, self._request_turn_id)
+                              if acceptance_file is not None else None)
+                self._acceptance = acceptance
                 final_state = self._invoke_agent_text(normalized, attachments)
             except Exception as error:
                 self._finish_agent_turn(turn_id, error=str(error))
@@ -612,6 +903,7 @@ class AITerminal(
                 self.emit_client_status_snapshot()
                 raise
             finally:
+                self._acceptance = None
                 self._ask_once_mode = previous_ask_once_mode
 
             if not self._finish_agent_turn(turn_id):
@@ -627,12 +919,17 @@ class AITerminal(
 
         messages = list(final_state.get("messages", []))
         interrupts = extract_interrupts(final_state) or self._current_interrupts()
+        summary = acceptance.finish(bool(interrupts)) if acceptance is not None else None
+        current_turn.get().finished = not interrupts and (
+            summary is None or summary["verdict"] in {"passed", "product_defect"}
+        )
         return {
             "ok": True,
             "thread_id": self.thread_id,
             "model": self.model_name,
             "pending_approval": bool(interrupts),
             "approval_requests": interrupt_action_requests(interrupts),
+            **({"acceptance": summary} if summary is not None else {}),
             "assistant_message": self._last_assistant_message(messages),
             "messages": len(messages),
             "checkpoint_path": str(self.checkpoint_path),
@@ -730,6 +1027,10 @@ class AITerminal(
             self._emit_event(AITerminalEvent("assistant_done"))
 
     def close(self) -> None:
+        if getattr(self, "_verification_scope", None) is not None and self.cancel_verification(closing=True):
+            return
+        if cancel_runs(self, closing=True):
+            return
         wait: AIConfirmationWait | None = None
         lock = getattr(self, "_ai_confirmation_lock", None)
         if lock is not None:
@@ -748,6 +1049,7 @@ class AITerminal(
                 return None
             current_turn_id = int(getattr(self, "_current_turn_id", 0) or 0) + 1
             self._current_turn_id = current_turn_id
+            self._request_turn_id = uuid4().hex
             if not isinstance(getattr(self, "_cancelled_turn_ids", None), set):
                 self._cancelled_turn_ids = set()
             self._current_turn_text = str(text)
@@ -780,12 +1082,15 @@ class AITerminal(
             return getattr(self, "_current_turn_text", None) is not None
 
     def _cancel_agent_turn(self) -> bool:
+        active = cancel_runs(self)
         lock = self._ensure_turn_lock()
         with lock:
             if getattr(self, "_current_turn_text", None) is None:
-                return False
+                return active
             if not isinstance(getattr(self, "_cancelled_turn_ids", None), set):
                 self._cancelled_turn_ids = set()
+            if getattr(self, "_verification_cancel", None) is not None:
+                self.cancel_verification()
             self._cancelled_turn_ids.add(self._current_turn_id)
             self._current_turn_text = None
         return True
@@ -912,6 +1217,7 @@ class AIConfirmationWait:
     wait_type: str
     event: Any
     accepted: bool | None = None
+    stop: threading.Event | None = None
 
     def __init__(self, *, prompt: str, wait_type: str) -> None:
         self.prompt = prompt

@@ -9,6 +9,7 @@ from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.messages import SystemMessage
 from typing_extensions import NotRequired
 
+from ai_automate_contro.ai.prompts.terminal import line_instructions
 from ai_automate_contro.plans.packages import resolve_plan_path
 from ai_automate_contro.support.paths import path_from_text
 from ai_automate_contro.ai.work_plan import (
@@ -19,6 +20,7 @@ from ai_automate_contro.ai.work_plan import (
 
 
 class AITerminalState(AgentState):
+    active_tool_groups: NotRequired[list[str]]
     current_plan_path: NotRequired[str]
     current_debug_workspace: NotRequired[str]
     latest_output_dir: NotRequired[str]
@@ -47,7 +49,9 @@ class AITerminalState(AgentState):
     latest_desktop_failure_repair_suggestions: NotRequired[str]
     latest_desktop_failure_state_files: NotRequired[str]
     latest_desktop_failure_screenshots: NotRequired[str]
-    work_plan_items: NotRequired[list[dict[str, str]]]
+    work_plan_items: NotRequired[list[dict[str, Any]]]
+    work_plan_goal: NotRequired[dict[str, Any] | None]
+    work_plan_turn_id: NotRequired[str]
     work_plan_summary: NotRequired[str]
 
 
@@ -56,37 +60,33 @@ def inject_ai_terminal_context(
     request: ModelRequest[Any],
     handler: Any,
 ) -> ModelResponse[Any]:
-    context_text = format_ai_terminal_context(request.state)
-    if not context_text:
-        return handler(request)
     base_content = request.system_message.content if request.system_message is not None else ""
     if isinstance(base_content, list):
         base_content = "\n".join(str(item) for item in base_content)
-    system_message = SystemMessage(content=f"{base_content}\n\n{context_text}".strip())
+    system_message = context_system_message(base_content, request.state)
     return handler(request.override(system_message=system_message))
 
 
+def merge_terminal_context(state: dict[str, Any], runtime: dict[str, Any]) -> dict[str, Any]:
+    return {**state, **{key: value for key, value in runtime.items()
+                       if not (key.startswith("latest_compression_") and state.get(key))}}
+
+
+def context_system_message(base_content: str, state: dict[str, Any]) -> SystemMessage:
+    layers = (base_content, line_instructions(state.get("active_tool_groups", ())),
+              format_ai_terminal_context(state))
+    return SystemMessage(content="\n\n".join(layer for layer in layers if layer))
+
+
 def build_ai_terminal_context_middleware(
-    context_state_provider: Callable[[], dict[str, Any]],
+    system_for_state: Callable[[dict[str, Any]], SystemMessage],
 ) -> Any:
     @wrap_model_call(state_schema=AITerminalState, name="AITerminalContextMiddleware")
     def _inject_runtime_ai_terminal_context(
         request: ModelRequest[Any],
         handler: Any,
     ) -> ModelResponse[Any]:
-        state = dict(request.state)
-        try:
-            state.update(context_state_provider())
-        except Exception:
-            pass
-        context_text = format_ai_terminal_context(state)
-        if not context_text:
-            return handler(request)
-        base_content = request.system_message.content if request.system_message is not None else ""
-        if isinstance(base_content, list):
-            base_content = "\n".join(str(item) for item in base_content)
-        system_message = SystemMessage(content=f"{base_content}\n\n{context_text}".strip())
-        return handler(request.override(system_message=system_message))
+        return handler(request.override(system_message=system_for_state(request.state)))
 
     return _inject_runtime_ai_terminal_context
 
@@ -194,18 +194,13 @@ def format_ai_terminal_context(state: dict[str, Any]) -> str:
     if isinstance(desktop_failure_screenshots, str) and desktop_failure_screenshots:
         lines.append(f"- latest_desktop_failure_screenshots: {desktop_failure_screenshots}")
         added = True
-    if not added:
-        plan_context = format_work_plan_for_context(
-            state.get("work_plan_items"),
-            summary=state.get("work_plan_summary", ""),
-        )
-        if not plan_context:
-            return ""
-        return plan_context
     plan_context = format_work_plan_for_context(
         state.get("work_plan_items"),
         summary=state.get("work_plan_summary", ""),
+        goal=state.get("work_plan_goal"),
     )
+    if not added:
+        return plan_context
     if plan_context:
         lines.extend(["", plan_context])
     lines.append("如果用户没有指定路径，优先使用这些上下文；如果上下文不足，再询问或调用工具确认。需要历史细节时，先读取压缩摘要，再按需读取归档消息文件的相关行段。")
@@ -315,6 +310,7 @@ def work_plan_update_from_tool_result(
         return {}
     return {
         "work_plan_items": normalize_work_plan_items(result.get("items")),
+        "work_plan_goal": result.get("goal"),
         "work_plan_summary": normalize_work_plan_summary(result.get("summary", "")),
     }
 

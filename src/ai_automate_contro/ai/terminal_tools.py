@@ -27,7 +27,9 @@ from ai_automate_contro.ai.run_failure_analysis import (
 )
 from ai_automate_contro.ai.desktop_inspection import inspect_desktop_tool as _inspect_desktop_tool
 from ai_automate_contro.ai.web_inspection import inspect_web_page_tool as _inspect_web_page_tool
-from ai_automate_contro.ai.work_plan import normalize_work_plan_items, normalize_work_plan_summary
+from ai_automate_contro.ai.work_plan import (
+    MAX_WORK_PLAN_ITEMS, merge_work_goal, normalize_work_plan_items, normalize_work_plan_summary, previous_work_goal,
+)
 from ai_automate_contro.app import schedule_manager
 from ai_automate_contro.support.paths import path_from_text
 
@@ -47,7 +49,6 @@ def run_plan_tool(
         plan_path,
         run_name=run_name,
         variable_overrides=variable_overrides,
-        latest_state_reader=read_latest_run_state_tool,
         manual_confirmation_handler=_manual_confirmation_handler,
         inspection_confirmation_handler=_inspection_confirmation_handler,
         run_event_handler=_run_event_handler,
@@ -347,14 +348,20 @@ def update_work_plan_tool(
     *,
     items: list[dict[str, Any]],
     summary: str = "",
+    goal: dict[str, Any] | None = None,
+    progress: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if len(items) > MAX_WORK_PLAN_ITEMS and (goal is not None or progress is not None or previous_work_goal.get()):
+        raise ValueError(f"有目标的工作计划须包含 1 到 {MAX_WORK_PLAN_ITEMS} 步。")
     normalized_items = normalize_work_plan_items(items)
     normalized_summary = normalize_work_plan_summary(summary)
+    goal = merge_work_goal(normalized_items, goal, progress)
     completed = sum(1 for item in normalized_items if item["status"] == "completed")
     active = next((item["title"] for item in normalized_items if item["status"] == "in_progress"), "")
     return {
         "ok": True,
         "summary": normalized_summary,
+        **({"goal": goal} if goal is not None else {}),
         "items": normalized_items,
         "total": len(normalized_items),
         "completed": completed,

@@ -56,6 +56,8 @@ python .\main.py tool call validate_debug_plan --args-json '{"workspace":"<outpu
 python .\main.py tool call run_debug_plan --args-json '{"workspace":"<output/debug/run>","run_name":"debug-run"}'
 ```
 
+AI 终端中的调试运行与原计划共享[中断核实记录](AI终端与交互式执行架构.md#中断运行的核实记录)。运行副本或自动修复前核对工作区清单、实际副本与原件路径。原件运行未结时，先核实业务结果。核实时查看嵌套的 `debug_run`，候选已写入与计划执行成功分别判定。直接 CLI 调试工具不受终端租约约束。
+
 ## 注入规则
 
 AI 只能向 `injected-plan/` 注入调试手段：
@@ -70,6 +72,10 @@ AI 只能向 `injected-plan/` 注入调试手段：
 通用注入支持 `start`、`end`、`before_step`、`after_step` 四种位置。失败修复优先使用 `before_step`，把截图、HTML、变量快照和人工确认插到失败步骤前，避免原失败步骤中断后导致末尾诊断永远无法执行。
 
 确认修复方向后，AI 优先通过 `patch_debug_workspace_json` 修改 `injected-plan/` 中的 JSON plan/config 文件。该工具按 JSON 路径执行 `replace`、`add`、`remove`，用于生成更小的补丁，避免整文件重写导致字段顺序噪声。
+
+直接填写定位修复仅接受由 `prepare_failure_debug_workspace` 准备的本次失败工作区。顶层浏览器 `element/fill` 使用简单 ID，单页真实超时且原 ID 消失时，核对失败时的完整 DOM、HTML 和计划版本。新目标须为唯一可见可编辑的普通文本输入，关联标签精确匹配明确的 user_hint，name 与原 ID 相同。隐藏重复 ID、敏感字段、复杂定位、缺证和歧义均不得自动修改。
+
+提议和写入时核对最新运行与准备时的运行、原件和快照、含初始诊断的副本及写入路径。运行变化、现场漂移或副本夹带改动时停止，不回退到等待候选。仍须通过排序门禁。只替换该步 selector，复验后由人工审批原件变更。
 
 自动候选修复使用 `propose_debug_fix`。该工具默认只返回候选，不写文件；传入 `apply: true` 后，也只会把 `source-copy/` 作为干净基线复制回 `injected-plan/`，再把最小修复写入 `injected-plan/plan.json`。这样 `patch.diff` 只包含真正修复，不会把 `print`、截图、HTML、变量快照或 `manual_confirm` 等调试注入带回原始 plan。
 
@@ -103,6 +109,10 @@ selector 自动修复有额外门禁：如果用户没有提供明确目标提�
 
 `debug prepare` / `prepare_failure_debug_workspace` 会读取最近失败运行，自动创建 debug workspace，并根据失败页面状态选择浏览器会话，把 `print`、`variables`、`html` 插到失败步骤前；需要用户协助时可额外启用 `manual_confirm`。桌面失败时会额外注入 `desktop_snapshot`、`desktop_observe` 和 `desktop_windows`，其中 `desktop_observe` 默认 `include_screenshot=false`；需要截图时显式使用 `debug-inject --preset screenshot` 或 `--preset desktop_screenshot`。notes 会写入 `failure_desktop_states`、配置开启时的 `failure_desktop_screenshots`、`desktop_diagnostics`、`desktop_repair_suggestions`、Window Query、Element Locator、near matches、selector hints 和 `capability_matrix.limitations` 摘要，便于 AI 进入 debug workspace 后直接按证据修正 plan。
 
+调试定位要区分运行序号和主计划位置。每执行一个动作，`step` 都会递增，失败现场和桌面诊断用它关联证据。`top_level_step` 从 1 开始，表示该动作所属的主计划顶层步骤。循环体、子计划及其他嵌套动作沿用最外层步骤的位置。失败分析保留 `failed_step.step`，用顶层位置计算 `plan_context.step_number` 和从 0 开始的 `step_index`。诊断注入、相邻步骤和修复候选路径都按顶层位置定位。旧记录缺少该字段时沿用 `step`，有嵌套执行的旧记录可能定位不准。
+
+例如，顶层第 1 步是执行两次单个动作的 `foreach`，第 2 步失败时运行序号为 4。诊断应插在第 2 步前，修复候选应指向 `steps[1]`。
+
 `screenshot` 和 `html` 需要指定浏览器会话名。`desktop_*` 预设使用 `desktop` 参数指定桌面会话名，未指定时默认 `desktop`。
 
 AI 不得在调试副本中绕过验证码、绕过人工验证或自动输入用户没有提供的凭据。用户已经提供或要求写入的凭据按本地调试原文保留，不做自动脱敏。
@@ -125,7 +135,21 @@ AI 终端应用补丁还必须经过 LangChain `HumanInTheLoopMiddleware`。模�
 
 桌面失败时，`analyze_latest_run_failure` 会读取 `failure-desktop-state/`，返回 `desktop_diagnostics` 和 `desktop_repair_suggestions`。AI 应先按建议检查 `desktop_diagnostics.capability_matrix.limitations`，再检查 `diagnostics.window.near_matches` 修正 Window Query，并按 `diagnostics.element.near_matches` 和 `selector_hints` 修正 Element Locator。AI 终端上下文会保留最近桌面失败的状态、诊断数量、修复建议和失败 state 路径摘要；只有配置开启时才会出现失败截图路径。
 
+`run_debug_plan` 和 `propose_debug_fix` 触发的 `debug_run` 均遵循[本次运行证据规则](AI终端与交互式执行架构.md)。调试副本的 `run_id` 只标识该次复现，不能作为原计划已修复的证明。
+
 如果这些证据仍不足以定位问题，AI 才进入真实调试流程：创建 debug workspace，在 `injected-plan/` 中注入 HTML、桌面快照、窗口列表、变量落盘、`manual_confirm` 或更细的断言，然后运行调试副本真实复现；截图类诊断必须显式选择 screenshot preset。桌面修复优先使用 `propose_debug_fix` 生成 Window Query 或 Element Locator 候选；控件候选只有来自唯一、高稳定度 `selector_hints` 时才允许自动应用，窗口候选默认要求人工 review 或明确 `user_hint`。候选应用后仍必须运行 `validate_debug_plan` 和 `run_debug_plan`，最后用 `generate_debug_patch` 生成干净补丁。这个过程仍然不能直接修改原始 plan。
+
+## 失败归因与自动修复防重
+
+`analyze_latest_run_failure` 返回 `diagnosis`，调试准备工具通过 `analysis` 透传，`propose_debug_fix` 同时给出归因和下一步。原始错误和完整现场仍可读取。
+
+- `business_mismatch` 表示断言或等待已经取得实际值，且执行器报告它与期望不符。先核对输入、页面和业务结果，保留期望、比较方式和断言。
+- `locator` 表示定位失败与现场相符。浏览器按执行序号、动作、浏览器与页面关联页面状态和 HTML。未指定页面时，同一浏览器必须只有一个符合条件的页面。桌面按执行序号、动作和桌面会话匹配定位诊断。只把唯一匹配的现场交给候选生成器。定位失败本身不能证明替代目标正确，仍须通过原有填写绑定、置信度和歧义门禁。
+- `insufficient_evidence` 表示无法唯一绑定、证据冲突、运行未失败或原因不明。先补充失败现场，不能凭日志中的 timeout 或 selector 推断应当替换定位。只有 `locator` 允许自动写入和自动复跑。
+
+通过门禁且 `apply=true` 时，先核对原件与 `source-copy/plan.json`，再在原计划包 `output/debug/` 直接独占创建 `fix-<SHA256>.json` 尝试记录，然后才能重置和修改副本。标识包含计划内容、原件失败运行、执行步、绑定现场内容和选中的 JSON 操作。同一对象独立字段的操作换序视为同一方案，相关操作的先后顺序保留。新建工作区、更换提示或调试运行名都不重置记录。预览或门禁拒绝不占用记录。
+
+已有记录时不重写副本、笔记或补丁，也不自动复跑。尝试记录只说明已开始处理，即使校验失败、运行失败或中断也保留。先核实已发生的影响，需要时可显式调用 `run_debug_plan` 复验。新现场或不同方案重新通过全部门禁，填写修复仍需绑定本次现场。尝试记录不进入补丁，不能替代原件审批、未决核实或业务验收。
 
 ## 修复流程
 

@@ -28,6 +28,7 @@ from ai_automate_contro.ai.image_attachments import (
     image_attachment_placeholder,
 )
 from ai_automate_contro.ai.compression_recall import read_compression_archive_tool
+from ai_automate_contro.ai.context_budget import ContextBudget
 from ai_automate_contro.ai.session_compression import archive_messages, redact_image_data_urls
 from ai_automate_contro.ai.session_store import (
     count_images_in_messages,
@@ -225,9 +226,12 @@ def self_check_ai_terminal_state(project_root: str | Path) -> dict[str, Any]:
 
 
 def _check_terminal_prompt_strategy() -> dict[str, Any]:
-    from ai_automate_contro.ai.prompts.terminal import build_system_prompt
+    from ai_automate_contro.ai.prompts.terminal import build_system_prompt, line_instructions
 
-    prompt = build_system_prompt()
+    core = build_system_prompt()
+    web = line_instructions(["browser"])
+    desktop = line_instructions(["desktop"])
+    prompt = "\n\n".join([core, web, desktop])
     required_fragments = [
         "开工前判断：",
         "目标、范围、目标 plan/URL/文件、输入数据、输出要求、登录权限和验收标准",
@@ -301,13 +305,16 @@ def _check_terminal_prompt_strategy() -> dict[str, Any]:
         "未覆盖测试和残余风险",
     ]
     missing = [fragment for fragment in required_fragments if fragment not in prompt]
+    for required, selected in (("网页 plan 创建规则：", web), ("桌面 plan 创建规则：", desktop)):
+        if required not in selected or prompt.count(required) != 1:
+            missing.append(required)
     section_order = [
         "你的职责：",
         "边界：",
         "开工前判断：",
         "执行循环：",
         "项目约定：",
-        "网页 plan 创建规则：",
+        "执行线取证和风险控制：",
         "工具使用：",
         "回答要求：",
     ]
@@ -1441,6 +1448,9 @@ def _check_terminal_structured_event_stream() -> dict[str, Any]:
     terminal.config = type("Config", (), {"service_name": "self-check"})()
     terminal.model_name = "fake-model"
     terminal.thread_id = "event-thread"
+    terminal.context_budget = ContextBudget()
+    terminal._request_budgets = {}
+    terminal.graph_recursion_limit = 128
     terminal._pending_attachments = []
     terminal._last_error = ""
     terminal.events = []
@@ -1689,6 +1699,7 @@ def _check_ai_mode_manual_confirmation_dialog() -> dict[str, Any]:
     terminal.events = []
     terminal._client_event_sink = terminal.events.append
     terminal.project_root = Path(".").resolve()
+    terminal.context_budget = ContextBudget()
     terminal.model = SimpleNamespace(invoke=lambda messages: AIMessage(content='{"decision":"approve"}'))
     terminal._ai_confirmation_lock = __import__("threading").Lock()
     terminal._ai_confirmation = None
@@ -1760,6 +1771,7 @@ def _check_ai_active_turn_input_classifier_routes_feedback() -> dict[str, Any]:
         ]
     )
     terminal = object.__new__(AITerminal)
+    terminal.context_budget = ContextBudget()
     terminal.model = SimpleNamespace(invoke=lambda messages: next(responses))
     terminal._ai_confirmation_lock = threading.Lock()
     terminal._ai_confirmation = AIConfirmationWait(prompt="请确认浏览器状态。", wait_type="manual_confirm")
@@ -1982,15 +1994,15 @@ def _check_terminal_tool_progress_output() -> dict[str, Any]:
 
 
 def _check_terminal_work_plan_events() -> dict[str, Any]:
+    from types import SimpleNamespace
+
+    from langchain_core.messages import AIMessage, ToolMessage
+
     from ai_automate_contro.ai.terminal import AITerminal
 
     terminal = object.__new__(AITerminal)
     terminal.events = []
-    terminal.context_updates = []
-    terminal.synced = 0
     terminal._client_event_sink = terminal.events.append
-    terminal._update_context_state = lambda update: terminal.context_updates.append(update)
-    terminal._sync_current_session_index = lambda: setattr(terminal, "synced", terminal.synced + 1)
 
     result = {
         "ok": True,
@@ -2004,7 +2016,10 @@ def _check_terminal_work_plan_events() -> dict[str, Any]:
         "completed": 1,
         "active": "运行可见浏览器探索",
     }
-    AITerminal._after_tool_call(terminal, "update_work_plan", {"summary": "创建真实网站 plan"}, result)
+    call = {"name": "update_work_plan", "args": result, "id": "plan-test"}
+    request = SimpleNamespace(tool_call=call, state={"messages": [AIMessage(content="", tool_calls=[call])]})
+    message = ToolMessage(content=json.dumps(result), name=call["name"], tool_call_id=call["id"])
+    update = terminal._call_work_plan_tool(request, lambda _: message).update
 
     tool_events = [event for event in terminal.events if event.kind in {"tool_started", "tool_finished"}]
     plan_events = [event for event in terminal.events if event.kind == "work_plan_updated"]
@@ -2018,9 +2033,9 @@ def _check_terminal_work_plan_events() -> dict[str, Any]:
         and plan_events[0].data.get("summary") == "创建真实网站 plan"
         and plan_events[0].data.get("items", [])[1].get("status") == "in_progress"
         and "当前工作计划：1/3 完成" in plan_events[0].text
-        and terminal.context_updates
-        and terminal.context_updates[-1]["work_plan_items"][1]["title"] == "运行可见浏览器探索"
-        and terminal.synced == 1
+        and update["messages"] == [message]
+        and update["work_plan_items"] == result["items"]
+        and update["work_plan_summary"] == result["summary"]
     )
     return _self_check_result(
         name="terminal_work_plan_updates_are_structured_events",
@@ -2030,8 +2045,7 @@ def _check_terminal_work_plan_events() -> dict[str, Any]:
                 {"kind": event.kind, "title": event.title, "text": event.text, "data": event.data}
                 for event in terminal.events
             ],
-            "context_updates": terminal.context_updates,
-            "synced": terminal.synced,
+            "work_plan_items": update["work_plan_items"],
         },
     )
 
@@ -2488,6 +2502,8 @@ class _FakeTerminal(AITerminalCommandsMixin):
             service_name="default",
             service_config={"model": "fake-model", "api_key": "test-api-key"},
         )
+        self.context_budget = ContextBudget()
+        self._request_budgets = {}
         self.model_name = "fake-model"
         self.graph_recursion_limit = 128
         self.thread_id = "alpha"

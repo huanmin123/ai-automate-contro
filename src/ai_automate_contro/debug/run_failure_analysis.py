@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ai_automate_contro.debug.failure_diagnosis import diagnose_failure
 from ai_automate_contro.debug.failure_dom import summarize_failure_html
 from ai_automate_contro.engine.desktop.targeting import compact_targeting
 from ai_automate_contro.debug.run_artifacts import (
@@ -87,7 +88,7 @@ def analyze_latest_run_failure_tool(
         desktop_diagnostics=desktop_diagnostics,
     )
 
-    return {
+    analysis = {
         "ok": True,
         "plan_path": str(resolved_plan_path),
         "output_dir": str(run_output_dir),
@@ -123,6 +124,8 @@ def analyze_latest_run_failure_tool(
             "生成 patch.diff 前，先运行并校验 injected-plan。",
         ],
     }
+    analysis["diagnosis"] = diagnose_failure(analysis)
+    return analysis
 
 
 def last_event_error(events: list[dict[str, Any]]) -> str:
@@ -149,6 +152,7 @@ def detect_failed_step(events: list[dict[str, Any]], state: Any) -> dict[str, An
             continue
         return {
             "step": fields.get("step"),
+            "top_level_step": fields.get("top_level_step"),
             "action": fields.get("action"),
             "step_name": fields.get("step_name"),
             "error": fields.get("error"),
@@ -164,7 +168,7 @@ def detect_failed_step(events: list[dict[str, Any]], state: Any) -> dict[str, An
 def read_plan_step_context(plan_path: Path, failed_step: dict[str, Any] | None) -> dict[str, Any]:
     if not failed_step:
         return {}
-    step_number = failed_step.get("step")
+    step_number = failed_step.get("top_level_step") or failed_step.get("step")
     if not isinstance(step_number, int) or step_number <= 0:
         return {}
     document = read_json_if_exists(plan_path)
@@ -260,6 +264,7 @@ def collect_desktop_diagnostics(state_paths: list[str]) -> list[dict[str, Any]]:
             {
                 "path": str(path),
                 "step": payload.get("step"),
+                "desktop": payload.get("desktop"),
                 "action": payload.get("action", ""),
                 "step_name": payload.get("step_name", ""),
                 "error": payload.get("error", ""),

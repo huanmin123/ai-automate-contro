@@ -72,19 +72,27 @@
         document.getElementById("tap-result").textContent = "Tapped by locator";
       });
 
+      let starts = 0;
+      let ends = 0;
+      let trustedStart = false;
       let startX = 0;
       let startY = 0;
       const swipeSurface = document.getElementById("swipe-surface");
       swipeSurface.addEventListener("touchstart", (event) => {
+        starts++;
+        trustedStart = event.isTrusted;
+        document.getElementById("swipe-result").textContent = "Swipe started";
         startX = event.changedTouches[0].clientX;
         startY = event.changedTouches[0].clientY;
       });
       swipeSurface.addEventListener("touchend", (event) => {
+        ends++;
         const endX = event.changedTouches[0].clientX;
         const endY = event.changedTouches[0].clientY;
-        if (Math.abs(endX - startX) > 120 && Math.abs(endY - startY) < 60) {
-          document.getElementById("swipe-result").textContent = "Swiped right";
-        }
+        const right = endX - startX > 120 && Math.abs(endY - startY) < 60;
+        const trusted = trustedStart && event.isTrusted;
+        document.getElementById("swipe-result").textContent =
+          starts === 1 && ends === 1 && trusted && right ? "Swiped right" : "Invalid swipe";
       });
 
       document.getElementById("load-har").addEventListener("click", async () => {

@@ -54,8 +54,10 @@ def capture_failure_state(
                         error=str(screenshot_error),
                     )
             html_path = html_dir / f"{file_stem}.html"
+            html_saved = False
             try:
                 html_path.write_text(page.content(), encoding="utf-8")
+                html_saved = True
                 state.failure_htmls.append(str(html_path))
                 state.logger.log(
                     "warning",
@@ -88,6 +90,16 @@ def capture_failure_state(
                     screenshot=str(screenshot_path) if screenshot_path is not None and screenshot_path.exists() else "",
                     html=str(html_path) if html_path.exists() else "",
                 )
+                if html_saved and action == "element" and step and step.get("type") == "fill":
+                    try:
+                        if state.fill_run and len(state.sessions) == len(session.pages) == 1:
+                            evidence = state.fill_run.collect(
+                                page, html_path, step, step_number, state.state_writer.snapshot(), error,
+                            )
+                            if evidence:
+                                page_state["fill_repair"] = evidence
+                    except Exception as capture_error:
+                        state.logger.log("warning", "fill repair capture failed", step=step_number, error=str(capture_error))
                 with page_state_path.open("w", encoding="utf-8") as file:
                     json.dump(page_state, file, ensure_ascii=False, indent=2)
                 state.failure_page_states.append(str(page_state_path))

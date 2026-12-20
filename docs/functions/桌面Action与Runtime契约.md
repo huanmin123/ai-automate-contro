@@ -51,7 +51,7 @@ Phase 0 基线明确不做：
 
 - 对外保持共享 action 名称。Windows/macOS 差异优先落到同一个 action 的参数、backend adapter、app profile 或底层别名，不新增 `windows_*`、`macos_*` 这类平行 action。
 - 应用启动名、进程名、窗口查询和默认等待参数放到 app profile 的 `platforms.windows/macos`。
-- 单个 step 的少量参数差异使用 `platform_overrides`，执行器按当前 desktop session 平台或本机系统合并覆盖；覆盖值不能切换 `action`。
+- 单个 step 的少量参数差异使用 `platform_overrides`。执行器按已有桌面会话的平台、`open_desktop` 指定的平台或本机系统选择一个分支。合并后沿用原 action 的参数规则，不能切换 `action`。`desktop_input.hotkey` 在窗口交互前检查渲染后的 `keys`，必须是非空数组且每项均为含非空白字符的字符串。
 - 系统快捷键使用 `desktop_input.hotkey` 的 `primary`、`mod`、`shortcut`、`cmd_or_ctrl` 等别名，由输入后端映射为 macOS `command` 或 Windows/Linux `ctrl`。
 
 ## 顶层 Plan 契约

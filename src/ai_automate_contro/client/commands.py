@@ -20,7 +20,7 @@ LOCAL_COMMANDS: dict[str, str] = {
     "copy-last": "把最近一条 AI 回复写入本地剪贴板文件",
     "details": "切换工具调用细节显示",
     "exit": "关闭客户端",
-    "export": "导出当前可见对话为 Markdown：/export [path]",
+    "export": "导出对话和回合摘要为 Markdown：/export [path]",
     "help": "查看客户端和 AI 会话命令",
     "plan": "查看当前 AI 工作计划",
     "status": "查看客户端、AI 会话和当前 plan 状态",
@@ -29,6 +29,7 @@ LOCAL_VISIBLE_COMMANDS: dict[str, str] = {
     "help": LOCAL_COMMANDS["help"],
     "status": LOCAL_COMMANDS["status"],
     "plan": LOCAL_COMMANDS["plan"],
+    "details": LOCAL_COMMANDS["details"],
     "clear": LOCAL_COMMANDS["clear"],
     "copy-last": LOCAL_COMMANDS["copy-last"],
     "export": LOCAL_COMMANDS["export"],
@@ -37,17 +38,19 @@ LOCAL_VISIBLE_COMMANDS: dict[str, str] = {
 
 AI_SESSION_COMMANDS: dict[str, str] = {
     "approve": "批准当前等待的受保护操作",
-    "image": "把本地图片加入下一条消息",
+    "image": "添加本地图片，Tab 补全路径，F3 预览",
     "new": "新建一个 AI 会话",
     "reject": "拒绝当前等待审批的操作",
     "resume": "恢复已保存的 AI 会话",
-    "sessions": "列出已保存 AI 会话",
+    "sessions": "搜索并恢复已保存的会话，带参数可列出会话",
+    "verify": "验收已有浏览器计划 /verify <计划路径> | <需求>，/verify confirm <码>，/verify cancel",
 }
 AI_SESSION_VISIBLE_COMMANDS: dict[str, str] = {
     "sessions": AI_SESSION_COMMANDS["sessions"],
     "resume": AI_SESSION_COMMANDS["resume"],
     "new": AI_SESSION_COMMANDS["new"],
     "image": AI_SESSION_COMMANDS["image"],
+    "verify": AI_SESSION_COMMANDS["verify"],
     "approve": AI_SESSION_COMMANDS["approve"],
     "reject": AI_SESSION_COMMANDS["reject"],
 }
@@ -58,6 +61,11 @@ SCOPE_LABELS = {
     "client": "客户端",
     "ai": "AI 会话",
 }
+
+
+def is_verify_command(text: str) -> bool:
+    parts = text.split(maxsplit=1)
+    return bool(parts) and parts[0].lower() == "/verify"
 
 
 def all_client_commands() -> list[ClientCommandSpec]:

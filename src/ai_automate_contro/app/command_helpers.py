@@ -5,14 +5,14 @@ import re
 from pathlib import Path
 from typing import Any
 
-from ai_automate_contro.engine.executor import execute_plan
 from ai_automate_contro.plans.loader import detect_document_type, load_plan
 from ai_automate_contro.plans.packages import discover_plan_packages, plan_matches_filter, summarize_plan
-from ai_automate_contro.plans.validator import validate_plan_file
 from ai_automate_contro.support.paths import path_from_text
 
 
 def print_validation_result(raw_plan_path: str | Path, project_root: Path) -> int:
+    from ai_automate_contro.plans.validator import validate_plan_file
+
     result = validate_plan_file(raw_plan_path, project_root)
     if result.ok:
         print(f"计划校验通过：{result.plan_path}")
@@ -46,6 +46,8 @@ def run_plan(
     inspection_confirmation_handler: Any | None = None,
     interrupt_checker: Any | None = None,
 ) -> Any:
+    from ai_automate_contro.engine.executor import execute_plan
+
     document = load_plan(raw_plan_path)
     document_type = detect_document_type(document)
     if document_type != "plan":

@@ -6,13 +6,15 @@ AI 终端工具是 plan 级能力，只服务创建、管理、运行、调试�
 
 1. 在合适的 `src/ai_automate_contro/ai/` 行为模块里实现确定性工具函数，返回 JSON 可序列化的 `dict`。常见 plan/run/debug 编排入口可放在 `terminal_tools.py`，debug workspace 文件操作放在 `debug_workspace_tools.py`，plan 包读写放在 `plan_tools.py`；不要为了文件大小单独拆模块。
 2. 在 `src/ai_automate_contro/ai/tool_schemas.py` 中新增显式 Pydantic 参数模型。
-3. 在 `src/ai_automate_contro/ai/terminal_tool_registry.py` 的 `AI_TERMINAL_TOOL_SPECS` 单表登记工具名、处理函数、参数模型、描述、是否需要 `project_root` 和是否受保护。
+3. 在 `src/ai_automate_contro/ai/terminal_tool_registry.py` 的 `AI_TERMINAL_TOOL_SPECS` 单表登记工具名、工具组、模型可发现性、处理函数、参数模型、描述、是否需要 `project_root` 和是否受保护。
 4. 如果工具会修改原始 plan 包，优先重新设计为 debug workspace 内操作；确实需要写回原始 plan 时必须把该工具规格标记为 `protected=True` 并走 Human-in-the-loop。
 5. 运行 `python .\main.py tool check`，确认工具规格、schema、描述和保护边界完全对齐。
 6. 运行 `python .\main.py self-check ai-tools`，确认 LangChain `StructuredTool` 构建、共享 Pydantic schema、工具 invoke 回调、渐进式读取工具和受保护工具 HITL 守卫都通过。
 7. 运行 `python .\main.py tool schema <tool-name>`，检查 schema 是否只暴露必要字段。
 8. 对可直接 CLI 调用的工具运行 `python .\main.py tool call <tool-name> --args-json '{...}'` 做回归；`run_plan` 必须通过 AI 终端质量门禁后的工具循环验证，`apply_debug_patch_after_approval` 必须通过 HITL 审批流程验证。
 9. 如果工具会被 AI 自动选择，至少跑一次真实 AI 终端回归，确认模型会通过原生 `tool_calls` 调用它。
+
+任何可间接执行计划的终端工具也要验证[运行核实与重放保护](../architecture/AI终端与交互式执行架构.md#中断运行的核实记录)，包括人工等待和嵌套执行失败。核实命令不得注册为模型工具。
 
 ## 设计约束
 

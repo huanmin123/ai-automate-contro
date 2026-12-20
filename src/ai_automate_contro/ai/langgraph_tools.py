@@ -13,7 +13,12 @@ from ai_automate_contro.ai.terminal_tool_registry import (
     call_ai_terminal_tool,
     check_ai_terminal_tool_registry,
 )
-from ai_automate_contro.ai.plan_quality import compute_plan_signature, review_plan_quality_tool as review_plan_quality_direct
+from ai_automate_contro.ai.plan_quality import (
+    compute_plan_signature,
+    required_fill_inputs,
+    review_plan_quality_tool as review_plan_quality_direct,
+)
+from ai_automate_contro.plans.loader import load_plan
 from ai_automate_contro.ai.plan_tools import resolve_plan_path
 
 
@@ -168,13 +173,20 @@ def _enforce_run_plan_quality_gate(
     reviewed_plan_path = str(review.get("latest_plan_quality_review_plan_path") or "")
     if not plan_path:
         raise ValueError("run_plan 缺少 plan_path。")
-    resolved_plan_path = str(resolve_plan_path(plan_path))
+    entry = resolve_plan_path(plan_path)
+    resolved_plan_path = str(entry)
     if reviewed_plan_path and str(resolve_plan_path(reviewed_plan_path)) != resolved_plan_path:
         raise ValueError("最近一次 review_plan_quality 针对的是另一个 plan，不能复用。请对当前 plan 重新复查。")
     expected_signature = str(review.get("latest_plan_quality_review_signature") or "")
     current_signature = compute_plan_signature(plan_path)
     if not expected_signature or expected_signature != current_signature:
         raise ValueError("plan 在最近一次 review_plan_quality 后发生变化，质量复查已失效。请重新调用 review_plan_quality。")
+    overrides = kwargs.get("variable_overrides") or {}
+    missing = [f"第 {item['step']} 步 {item['name']}" for item in required_fill_inputs(load_plan(entry), entry)
+               if item["name"] not in overrides]
+    if missing:
+        raise ValueError("填写缺少输入 " + "、".join(missing) +
+                         "。尚未执行。请按本次授权提供 variable_overrides，或补齐计划变量后重新复查。")
 
 
 def _json_safe_tool_payload(value: Any) -> Any:

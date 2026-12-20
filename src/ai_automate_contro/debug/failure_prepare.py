@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ai_automate_contro.debug.fill_binding import is_fill_failure, write_fill_binding
 from ai_automate_contro.debug.workspace import create_debug_workspace, inject_debug_steps
 from ai_automate_contro.support.utils import dict_get, first_string, safe_int
 
@@ -38,7 +39,8 @@ def prepare_failure_debug_workspace(
             f"prepare_failure_debug_workspace requires a failed run; latest status is '{status}'. "
             "Run the plan first or pass a failed output_dir."
         )
-    failed_step_number = safe_int(dict_get(dict_get(analysis, "failed_step"), "step"))
+    failed_step = dict_get(analysis, "failed_step")
+    failed_step_number = safe_int(dict_get(failed_step, "top_level_step") or dict_get(failed_step, "step"))
     browser, page = failure_browser_page(analysis)
     desktop = failure_desktop_session(analysis)
     presets = ["print", "variables"]
@@ -55,7 +57,7 @@ def prepare_failure_debug_workspace(
         name=name or "failure-debug",
     )
     position = "before_step" if failed_step_number else "end"
-    message = failure_debug_message(analysis)
+    message = failure_debug_message(analysis, failed_step_number)
     injection = inject_debug_steps(
         workspace.root,
         presets=presets,
@@ -76,6 +78,8 @@ def prepare_failure_debug_workspace(
         page=page,
         desktop=desktop,
     )
+    if is_fill_failure(analysis):
+        write_fill_binding(workspace, analysis)
     validation = validate_plan(project_root, workspace.injected_plan_dir / "plan.json")
     return {
         "ok": validation["ok"],
@@ -94,6 +98,10 @@ def failure_browser_page(analysis: dict[str, Any]) -> tuple[str | None, str | No
             try:
                 state = _read_json_if_exists(Path(str(raw_path)))
             except OSError:
+                state = None
+            except ValueError:
+                if not is_fill_failure(analysis):
+                    raise
                 state = None
             browser = first_string(dict_get(state, "browser"))
             page = first_string(dict_get(state, "page"))
@@ -126,9 +134,8 @@ def failure_desktop_session(analysis: dict[str, Any]) -> str | None:
     return None
 
 
-def failure_debug_message(analysis: dict[str, Any]) -> str:
+def failure_debug_message(analysis: dict[str, Any], step_number: int | None) -> str:
     failed_step = dict_get(analysis, "failed_step")
-    step_number = dict_get(failed_step, "step")
     plan_failed_step = dict_get(dict_get(analysis, "plan_context"), "failed_step")
     action = dict_get(failed_step, "action") or dict_get(plan_failed_step, "action") or "step"
     error = first_string(dict_get(analysis, "error")).splitlines()[0:1]

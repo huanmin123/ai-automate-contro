@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import json
 import shutil
+from contextlib import nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
+from ai_automate_contro.ai.run_recovery import RunBlocked
+from ai_automate_contro.ai.run_turn import RECOVERY, current_turn
 from ai_automate_contro.app.runtime_config import plan_roots_for_project
 from ai_automate_contro.engine.executor import execute_plan
 from ai_automate_contro.plans.loader import detect_document_type, load_plan
@@ -19,6 +24,10 @@ from ai_automate_contro.plans.templates import create_plan_package_from_template
 from ai_automate_contro.plans.validator import ValidationIssue, validate_plan_file
 from ai_automate_contro.support.jsonc import loads_jsonc, load_jsonc
 from ai_automate_contro.support.paths import is_absolute_path_text, path_from_text
+from ai_automate_contro.support.utils import make_timestamp, sanitize_name
+
+
+plan_run_hooks: ContextVar[tuple[Any, Any, Any]] = ContextVar("plan_run_hooks", default=(None, None, None))
 
 
 MAX_PACKAGE_DOCS = 20
@@ -275,7 +284,6 @@ def run_plan_tool(
     *,
     run_name: str | None = None,
     variable_overrides: dict[str, Any] | None = None,
-    latest_state_reader: Any | None = None,
     manual_confirmation_handler: Any | None = None,
     inspection_confirmation_handler: Any | None = None,
     run_event_handler: Any | None = None,
@@ -285,30 +293,79 @@ def run_plan_tool(
     document_type = detect_document_type(document)
     if document_type != "plan":
         raise ValueError("只能运行 plan 文档。请确认文件是 plan 包入口 plan.json。")
+    entry = resolve_plan_path(plan_path)
+    run_id = uuid4().hex
+    allocated: Path | None = None
+
+    def remember_directory(directory: Path, _logger: Any) -> None:
+        nonlocal allocated
+        allocated = directory
+
+    name = run_name or document.get("name") or entry.stem
     try:
-        result = execute_plan(
-            document,
-            root,
-            plan_path=plan_path,
-            run_name=run_name,
-            variable_overrides=variable_overrides or {},
-            manual_confirmation_handler=manual_confirmation_handler,
-            inspection_confirmation_handler=inspection_confirmation_handler,
-            run_event_handler=run_event_handler,
-            log_echo=run_event_handler is None,
-        )
+        directory = entry.parent / "output" / f"{make_timestamp()}-{sanitize_name(str(name))[:48]}-{run_id}"
+        if directory.exists():
+            raise FileExistsError(f"运行目录已存在：{directory}")
+        line, observer, interrupted = plan_run_hooks.get()
+        turn = current_turn.get()
+        if turn is not None:
+            interrupted = turn.cancelled
+            confirm = turn.terminal._wait_for_ai_confirmation
+            if manual_confirmation_handler is None:
+                manual_confirmation_handler = lambda prompt: confirm(prompt, wait_type="manual_confirm")
+            if inspection_confirmation_handler is None:
+                inspection_confirmation_handler = lambda prompt: confirm(prompt, wait_type="post_run_inspection")
+            if run_event_handler is None:
+                run_event_handler = lambda event: turn.terminal._handle_plan_run_event("propose_debug_fix", event)
+        execution = turn.execution(root, entry, directory, run_id) if turn else nullcontext()
+        with execution as outcome:
+            result = execute_plan(
+                document,
+                root,
+                plan_path=entry,
+                output_dir=directory,
+                run_context_handler=remember_directory,
+                browser_observation_handler=observer if line == "browser" else None,
+                desktop_observation_handler=observer if line == "desktop" else None,
+                interrupt_checker=interrupted,
+                run_name=run_name,
+                variable_overrides=variable_overrides or {},
+                manual_confirmation_handler=manual_confirmation_handler,
+                inspection_confirmation_handler=inspection_confirmation_handler,
+                run_event_handler=run_event_handler,
+                log_echo=run_event_handler is None,
+            )
+            if turn is not None:
+                outcome["passed"] = result.status == "passed"
+    except RunBlocked as error:
+        return {"ok": False, "error_type": "RunBlocked", "error": f"{error} {RECOVERY}"}
     except Exception as error:
-        payload: dict[str, Any] = {
+        return {
             "ok": False,
+            "run_id": run_id,
             "error": str(error),
+            "latest_state": _current_run_state(allocated, entry, name),
         }
-        if latest_state_reader is not None:
-            payload["latest_state"] = latest_state_reader(plan_path)
-        return payload
     return {
         "ok": result.status == "passed",
+        "run_id": run_id,
         "result": result.to_dict(),
     }
+
+
+def _current_run_state(directory: Path | None, entry: Path, name: str) -> dict[str, Any]:
+    if directory is None:
+        return {"ok": True, "output_dir": "", "state": None}
+    identity = {"output_dir": str(directory), "plan_path": str(entry), "run_name": name}
+    try:
+        state = json.loads((directory / "state.json").read_text(encoding="utf-8"))
+        if not isinstance(state, dict) or any(state.get(k) != v for k, v in identity.items()):
+            raise ValueError("state.json 与本次运行不匹配")
+        if state.get("status") not in ("created", "running", "waiting", "failed", "stopped", "passed"):
+            raise ValueError("state.json 运行状态无效")
+    except (OSError, ValueError, RecursionError) as error:
+        return {"ok": False, "output_dir": str(directory), "state": None, "error": str(error)}
+    return {"ok": True, "output_dir": str(directory), "state": state}
 
 
 def resolve_plan_path(raw_plan_path: str | Path) -> Path:

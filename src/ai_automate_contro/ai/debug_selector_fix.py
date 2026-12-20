@@ -32,6 +32,14 @@ def build_debug_fix_proposals(
     if not current_selector:
         return []
 
+    return rank_selector_proposals(analysis, step_index, current_selector, user_hint=user_hint)
+
+
+def rank_selector_proposals(
+    analysis: dict[str, Any], step_index: int, current_selector: str, *, user_hint: str,
+) -> list[dict[str, Any]]:
+    """Rank replacements after the caller has verified the failed step."""
+    zero_based_index = step_index - 1
     candidates = _rank_selector_candidates(
         dict_get(analysis, "dom_summaries"),
         current_selector=current_selector,

@@ -8,6 +8,7 @@ from typing import Any
 
 from langchain_openai import ChatOpenAI
 
+from ai_automate_contro.ai.context_budget import ContextBudget
 from ai_automate_contro.app.errors import UserFacingError
 from ai_automate_contro.app.runtime_config import default_ai_config_dir_for_project
 from ai_automate_contro.plans.config import load_plan_config
@@ -68,13 +69,20 @@ def load_ai_terminal_config(project_root: Path, *, service_name: str = "default"
 
 
 def build_chat_model(service_config: dict[str, Any], *, service_name: str = "default") -> ChatOpenAI:
+    limits = ContextBudget.from_config(service_config)
     kwargs: dict[str, Any] = {
         "model": str(service_config["model"]),
         "api_key": resolve_ai_terminal_api_key(service_name, service_config),
         "timeout": float(service_config.get("timeout_seconds", 90)),
-        "temperature": float(service_config.get("temperature", 0.2)),
+        "max_tokens": limits.max_output_tokens,
+        "use_responses_api": False,
         "streaming": True,
     }
+    if limits.reasoning_effort is not None:
+        kwargs["reasoning_effort"] = limits.reasoning_effort
+    if limits.reasoning_effort is None or "temperature" in service_config:
+        kwargs["temperature"] = float(service_config.get("temperature", 0.2))
+    kwargs["stream_usage"] = False
     if service_config.get("base_url"):
         kwargs["base_url"] = str(service_config["base_url"])
     if service_config.get("max_retries") is not None:

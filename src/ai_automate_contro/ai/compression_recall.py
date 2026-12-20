@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import logging
+from collections.abc import Iterator
+from itertools import islice
 import subprocess
 from pathlib import Path
 from typing import Any, Literal
@@ -14,12 +17,13 @@ from ai_automate_contro.ai.file_search import (
     clamp_int,
     truncate_line,
 )
-from ai_automate_contro.ai.session_compression import redact_image_data_urls, sanitize_thread_id, session_root
+from ai_automate_contro.ai.session_compression import redact_image_data_urls, session_root
 from ai_automate_contro.ai.terminal_message_utils import message_content_to_text
+from ai_automate_contro.ai.tool_results import read_tool_result
 from ai_automate_contro.support.paths import path_from_text
 
 
-CompressionRecallMode = Literal["list", "summary", "messages", "manifest", "search"]
+CompressionRecallMode = Literal["list", "summary", "messages", "manifest", "search", "tool_result"]
 
 
 def read_compression_archive_tool(
@@ -27,6 +31,9 @@ def read_compression_archive_tool(
     *,
     thread_id: str,
     mode: CompressionRecallMode = "summary",
+    result_id: str = "",
+    offset: int = 0,
+    limit: int = 2048,
     archive_path: str | Path = "",
     pattern: str = "",
     literal: bool = True,
@@ -39,23 +46,24 @@ def read_compression_archive_tool(
     root = Path(project_root).resolve()
     if not thread_id.strip():
         raise ValueError("read_compression_archive 需要当前 thread_id。")
-    thread = sanitize_thread_id(thread_id)
-    compressions_root = session_root(root, thread) / "compressions"
+    if mode == "tool_result":
+        return read_tool_result(root, thread_id, result_id, offset, limit)
+    compressions_root = session_root(root, thread_id) / "compressions"
 
     if mode == "list":
-        return _list_archives(compressions_root, thread_id=thread, max_archives=max_archives)
+        return _list_archives(compressions_root, thread_id=thread_id, max_archives=max_archives)
 
-    archive_dir = _resolve_archive_dir(root, compressions_root, archive_path)
+    archive_dir, manifest = _resolve_archive_dir(root, compressions_root, archive_path, thread_id)
     if mode == "summary":
-        return _read_summary(archive_dir, thread_id=thread, start_line=start_line, line_count=line_count, max_bytes=max_bytes)
+        return _read_summary(archive_dir, thread_id=thread_id, start_line=start_line, line_count=line_count, max_bytes=max_bytes)
     if mode == "messages":
-        return _read_messages(archive_dir, thread_id=thread, start_line=start_line, line_count=line_count, max_bytes=max_bytes)
+        return _read_messages(archive_dir, thread_id=thread_id, start_line=start_line, line_count=line_count, max_bytes=max_bytes)
     if mode == "manifest":
-        return _read_manifest(archive_dir, thread_id=thread)
+        return _read_manifest(archive_dir, manifest, thread_id=thread_id)
     if mode == "search":
         return _search_archive(
             archive_dir,
-            thread_id=thread,
+            thread_id=thread_id,
             pattern=pattern,
             literal=literal,
             max_matches=max_matches,
@@ -65,29 +73,22 @@ def read_compression_archive_tool(
 
 def _list_archives(compressions_root: Path, *, thread_id: str, max_archives: int) -> dict[str, Any]:
     archives: list[dict[str, Any]] = []
-    if compressions_root.exists():
-        limit = clamp_int(max_archives, minimum=1, maximum=100)
-        archive_dirs = sorted(
-            (path for path in compressions_root.iterdir() if path.is_dir()),
-            key=lambda path: path.name,
-            reverse=True,
-        )[:limit]
-        for archive_dir in archive_dirs:
-            manifest = _load_manifest(archive_dir)
-            summary_preview = _read_text_preview(archive_dir / "summary.md", max_chars=500)
-            archives.append(
-                {
-                    "archive_dir": str(archive_dir),
-                    "messages_path": str(archive_dir / "messages.jsonl"),
-                    "summary_path": str(archive_dir / "summary.md"),
-                    "manifest_path": str(archive_dir / "manifest.json"),
-                    "created_at": manifest.get("created_at"),
-                    "reason": manifest.get("reason"),
-                    "message_count": manifest.get("message_count"),
-                    "token_count": manifest.get("token_count"),
-                    "summary_preview": summary_preview,
-                }
-            )
+    limit = clamp_int(max_archives, minimum=1, maximum=100)
+    for archive_dir, manifest in islice(_thread_archives(compressions_root, thread_id), limit):
+        summary_preview = _read_text_preview(archive_dir / "summary.md", max_chars=500)
+        archives.append(
+            {
+                "archive_dir": str(archive_dir),
+                "messages_path": str(archive_dir / "messages.jsonl"),
+                "summary_path": str(archive_dir / "summary.md"),
+                "manifest_path": str(archive_dir / "manifest.json"),
+                "created_at": manifest.get("created_at"),
+                "reason": manifest.get("reason"),
+                "message_count": manifest.get("message_count"),
+                "token_count": manifest.get("token_count"),
+                "summary_preview": summary_preview,
+            }
+        )
     return {
         "ok": True,
         "tool": "read_compression_archive",
@@ -153,11 +154,8 @@ def _read_messages(
     }
 
 
-def _read_manifest(archive_dir: Path, *, thread_id: str) -> dict[str, Any]:
+def _read_manifest(archive_dir: Path, manifest: dict[str, Any], *, thread_id: str) -> dict[str, Any]:
     manifest_path = archive_dir / "manifest.json"
-    manifest = _load_manifest(archive_dir)
-    if not manifest and not manifest_path.exists():
-        raise FileNotFoundError(f"压缩归档 manifest 不存在：{manifest_path}")
     return {
         "ok": True,
         "tool": "read_compression_archive",
@@ -254,46 +252,53 @@ def _search_archive(
     }
 
 
-def _resolve_archive_dir(root: Path, compressions_root: Path, archive_path: str | Path) -> Path:
-    if archive_path:
-        candidate = path_from_text(archive_path)
-        if not candidate.is_absolute():
-            candidate = root / candidate
-        resolved = candidate.resolve()
-        archive_dir = resolved.parent if resolved.name in {"summary.md", "messages.jsonl", "manifest.json"} else resolved
-    else:
-        archive_dir = _latest_archive_dir(compressions_root)
+def _resolve_archive_dir(
+    root: Path, compressions_root: Path, archive_path: str | Path, thread_id: str,
+) -> tuple[Path, dict[str, Any]]:
+    if not archive_path:
+        latest = next(_thread_archives(compressions_root, thread_id), None)
+        if latest is None:
+            raise FileNotFoundError(f"当前线程没有压缩归档：{compressions_root}")
+        return latest
 
-    archive_dir = archive_dir.resolve()
+    candidate = path_from_text(archive_path)
+    resolved = (root / candidate).resolve()
+    archive_dir = resolved.parent if resolved.name in {"summary.md", "messages.jsonl", "manifest.json"} else resolved
     if archive_dir.parent != compressions_root.resolve():
         raise ValueError("压缩归档路径必须位于当前线程的 compressions/<archive>/ 下。")
-    if not archive_dir.exists() or not archive_dir.is_dir():
+    if not archive_dir.is_dir():
         raise FileNotFoundError(f"压缩归档目录不存在：{archive_dir}")
-    return archive_dir
+    manifest = _load_manifest(archive_dir)
+    if manifest["thread_id"] != thread_id:
+        raise ValueError("压缩归档不属于当前线程。")
+    return archive_dir, manifest
 
 
-def _latest_archive_dir(compressions_root: Path) -> Path:
+def _thread_archives(
+    compressions_root: Path, thread_id: str,
+) -> Iterator[tuple[Path, dict[str, Any]]]:
     if not compressions_root.exists():
-        raise FileNotFoundError(f"当前线程没有压缩归档目录：{compressions_root}")
-    archive_dirs = sorted(
-        (path for path in compressions_root.iterdir() if path.is_dir()),
-        key=lambda path: path.name,
-        reverse=True,
-    )
-    if not archive_dirs:
-        raise FileNotFoundError(f"当前线程没有压缩归档：{compressions_root}")
-    return archive_dirs[0]
+        return
+    root = compressions_root.resolve()
+    for path in sorted(root.iterdir(), key=lambda item: item.name, reverse=True):
+        if not path.is_dir() or path.resolve().parent != root:
+            continue
+        try:
+            manifest = _load_manifest(path)
+        except (OSError, ValueError) as error:
+            logging.getLogger(__name__).warning("跳过无法确认归属的压缩归档 %s：%s", path, error)
+            continue
+        if manifest["thread_id"] == thread_id:
+            yield path, manifest
 
 
 def _load_manifest(archive_dir: Path) -> dict[str, Any]:
     manifest_path = archive_dir / "manifest.json"
-    if not manifest_path.exists():
-        return {}
-    try:
-        value = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return {}
-    return value if isinstance(value, dict) else {}
+    value = json.loads(manifest_path.read_text(encoding="utf-8"))
+    owner = value.get("thread_id") if isinstance(value, dict) else None
+    if not isinstance(owner, str) or not owner.strip():
+        raise ValueError(f"压缩归档 manifest 缺少有效的 thread_id：{manifest_path}")
+    return value
 
 
 def _read_text_preview(path: Path, *, max_chars: int) -> str:

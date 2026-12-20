@@ -43,9 +43,13 @@ def _validate_http_fields(
         if not isinstance(url, str) or not url.strip():
             issues.append(ValidationIssue(location, "url 必须是非空字符串"))
         else:
-            scheme = urlsplit(url).scheme
-            if scheme not in {"http", "https"}:
-                issues.append(ValidationIssue(location, "url 只支持 http:// 或 https://"))
+            try:
+                scheme = urlsplit(url).scheme
+            except ValueError as error:
+                issues.append(ValidationIssue(location, f"url 格式错误：{error}"))
+            else:
+                if scheme not in {"http", "https"}:
+                    issues.append(ValidationIssue(location, "url 只支持 http:// 或 https://"))
     body_fields = [field for field in HTTP_BODY_FIELDS if field in step]
     if len(body_fields) > 1:
         issues.append(ValidationIssue(location, f"http.request 只能同时使用一种 body 字段，当前包含：{', '.join(body_fields)}"))

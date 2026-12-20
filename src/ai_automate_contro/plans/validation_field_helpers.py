@@ -148,7 +148,7 @@ def _validate_enum(
     if field not in step or _is_template(step[field]):
         return
     value = step[field]
-    if value not in allowed:
+    if not isinstance(value, str) or value not in allowed:
         allowed_text = ", ".join(sorted(allowed))
         issues.append(ValidationIssue(location, f"{field} 不支持的取值：{value}；可选值：{allowed_text}"))
 

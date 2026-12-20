@@ -8,6 +8,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 from ai_automate_contro.ai.plan_tools import issue_to_dict, resolve_plan_path
+from ai_automate_contro.engine.executor import _build_builtin_variables
+from ai_automate_contro.engine.template import FULL_PLACEHOLDER_RE
 from ai_automate_contro.plans.loader import load_plan
 from ai_automate_contro.plans.validator import validate_plan_file
 from ai_automate_contro.support.paths import is_absolute_path_text, path_from_text
@@ -309,6 +311,29 @@ DESKTOP_SCENARIO_NEGATIVE_TOKENS = (
 )
 
 
+def required_fill_inputs(document: dict[str, Any], entry: Path) -> list[dict[str, Any]]:
+    """Only a straight-line prefix with no assignments proves a missing root."""
+    variables = document.get("variables", {})
+    if (entry.name != "plan.json" or document.get("automation_type") != "browser"
+            or not isinstance(variables, dict)):
+        return []
+    # Only keys matter here. The run directory has not been allocated yet.
+    folder = entry.parent
+    known = _build_builtin_variables(folder, folder, folder, {}, variables, {})
+    required = []
+    for index, step in enumerate(document.get("steps", []), 1):
+        if (not isinstance(step, dict) or step.get("action") not in ("open_browser", "navigate", "wait", "element")
+                or any(k in step for k in ("trigger", "platform_overrides", "output"))):
+            break
+        if step["action"] != "element" or step.get("type") != "fill":
+            continue
+        value = step.get("value")
+        match = FULL_PLACEHOLDER_RE.fullmatch(value) if isinstance(value, str) else None
+        if match and "." not in match[1] and match[1] not in known:
+            required.append({"step": index, "name": match[1]})
+    return required
+
+
 def review_plan_quality_tool(
     project_root: str | Path,
     *,
@@ -422,7 +447,10 @@ def review_plan_quality_tool(
     _review_file_data_transform_intent(profile, step_records, strict, checks, issues, facts, missing_facts)
     _review_manual_confirm(profile, step_records, strict, checks, issues, facts, missing_facts, uncertain_facts)
 
-    return _quality_result(
+    required = required_fill_inputs(package["documents"][0]["document"], resolved_plan_path)
+    if required:
+        uncertain_facts.append("填写步骤缺少计划变量。仅使用本次授权的 variable_overrides，或补齐计划变量后重新复查。")
+    result = _quality_result(
         plan_path=resolved_plan_path,
         checks=checks,
         issues=issues,
@@ -432,6 +460,9 @@ def review_plan_quality_tool(
         validation_errors=[],
         planned_output_path=planned_output_path,
     )
+    if required:
+        result["required_fill_inputs"] = required
+    return result
 
 
 def _review_browser_flow(
@@ -1483,9 +1514,13 @@ def _profile_request(user_request: str, evidence_summary: str, planned_output_pa
     urls = _dedupe(URL_RE.findall(request))
     output_hint = planned_output_path or _extract_output_hint(request)
     output_filename = _extract_output_filename(planned_output_path, request)
-    account_values = _credential_values(ACCOUNT_VALUE_RE.findall(request))
     password_values = _credential_values(PASSWORD_VALUE_RE.findall(request))
     login_intent = _contains_any(request, LOGIN_TOKENS)
+    credential_context = login_intent or _contains_any(request, PASSWORD_FIELD_TOKENS)
+    account_values = _credential_values(
+        match.group(1) for match in ACCOUNT_VALUE_RE.finditer(request)
+        if credential_context or not _is_account_id_column(match)
+    )
     file_data_intent = _contains_any(request_context, FILE_DATA_TOKENS)
     file_data_transform_explicit = _has_explicit_file_data_transform_request(
         request_context
@@ -2060,6 +2095,16 @@ def _same_url_host(left: str, right: str) -> bool:
     left_host = urlparse(left).netloc.lower()
     right_host = urlparse(right).netloc.lower()
     return bool(left_host and right_host and left_host == right_host)
+
+
+def _is_account_id_column(match: re.Match[str]) -> bool:
+    # Only the adjacent column reference is excluded. Other values may be literal "id".
+    if not re.fullmatch(r"(?:账户|账号|用户)\s*id", match.group(), re.IGNORECASE):
+        return False
+    request = match.string
+    return bool(re.search(r"(?:提取|读取|导出)\s*$", request[:match.start()])) and not re.match(
+        r"\s*[:：=是为]", request[match.end():]
+    )
 
 
 def _credential_values(raw_values: Any) -> list[str]:

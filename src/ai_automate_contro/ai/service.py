@@ -9,6 +9,7 @@ from typing import Any
 from openai import OpenAI
 
 from ai_automate_contro.app.errors import UserFacingError
+from ai_automate_contro.ai.context_budget import ContextBudget
 from ai_automate_contro.ai.prompts.controlled_ai import (
     CONTROLLED_AI_SYSTEM_PROMPT,
     build_controlled_ai_payload,
@@ -90,6 +91,8 @@ def run_ai_task(
         messages=messages,
         schema=schema,
         schema_name=f"{task_type}_result",
+        budget=ContextBudget.from_config(service_config),
+        temperature=service_config.get("temperature"),
         response_format=response_format,
         strict=strict,
         stream=stream,
@@ -171,6 +174,8 @@ def call_model(
     *,
     client: OpenAI,
     response_api: str,
+    budget: ContextBudget,
+    temperature: float | None,
     model: str,
     messages: list[dict[str, str]],
     schema: dict[str, Any],
@@ -182,6 +187,8 @@ def call_model(
     if response_api == "responses":
         return _call_responses_api(
             client=client,
+            budget=budget,
+            temperature=temperature,
             model=model,
             messages=messages,
             schema=schema,
@@ -194,6 +201,8 @@ def call_model(
         raise ValueError(f"Unsupported AI API mode: {response_api}")
     return _call_chat_completions_api(
         client=client,
+        budget=budget,
+        temperature=temperature,
         model=model,
         messages=messages,
         schema=schema,
@@ -204,9 +213,21 @@ def call_model(
     )
 
 
+def _checked_chat_frame(frame: Any) -> Any:
+    if isinstance(frame, str):
+        return frame
+    raw = model_dump(frame)
+    for choice in raw.get("choices") or []:
+        if isinstance(choice, dict) and choice.get("finish_reason") in ("length", "content_filter"):
+            raise ValueError(f"AI 服务响应未完成：{raw}")
+    return raw
+
+
 def _call_chat_completions_api(
     *,
     client: OpenAI,
+    budget: ContextBudget,
+    temperature: float | None,
     model: str,
     messages: list[dict[str, str]],
     schema: dict[str, Any],
@@ -218,7 +239,12 @@ def _call_chat_completions_api(
     kwargs: dict[str, Any] = {
         "model": model,
         "messages": messages,
+        "max_completion_tokens": budget.max_output_tokens,
     }
+    if budget.reasoning_effort is not None:
+        kwargs["reasoning_effort"] = budget.reasoning_effort
+    if temperature is not None:
+        kwargs["temperature"] = temperature
     if response_format == "json_schema":
         kwargs["response_format"] = {
             "type": "json_schema",
@@ -235,15 +261,19 @@ def _call_chat_completions_api(
     if stream:
         kwargs["stream"] = True
 
+    budget.check_payload(messages, kwargs.get("response_format"))
     response = client.chat.completions.create(**kwargs)
     if stream:
-        return extract_chat_completion_stream_text(response)
-    return extract_chat_completion_text(response)
+        frames = response if isinstance(response, str) else (_checked_chat_frame(frame) for frame in response)
+        return extract_chat_completion_stream_text(frames)
+    return extract_chat_completion_text(_checked_chat_frame(response))
 
 
 def _call_responses_api(
     *,
     client: OpenAI,
+    budget: ContextBudget,
+    temperature: float | None,
     model: str,
     messages: list[dict[str, str]],
     schema: dict[str, Any],
@@ -255,7 +285,12 @@ def _call_responses_api(
     kwargs: dict[str, Any] = {
         "model": model,
         "input": messages,
+        "max_output_tokens": budget.max_output_tokens,
     }
+    if budget.reasoning_effort is not None:
+        kwargs["reasoning"] = {"effort": budget.reasoning_effort}
+    if temperature is not None:
+        kwargs["temperature"] = temperature
     if response_format == "json_schema":
         kwargs["text"] = {
             "format": {
@@ -270,7 +305,10 @@ def _call_responses_api(
     elif response_format != "plain":
         raise ValueError(f"Unsupported AI response format: {response_format}")
 
+    budget.check_payload(messages, kwargs.get("text"))
     response = client.responses.create(**kwargs)
     raw_response = model_dump(response)
+    if raw_response.get("status") in ("incomplete", "failed"):
+        raise ValueError(f"AI 服务响应未完成：{raw_response}")
     raw_text = getattr(response, "output_text", "") or extract_responses_text(raw_response)
     return raw_text, raw_response

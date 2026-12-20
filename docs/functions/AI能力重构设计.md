@@ -51,6 +51,10 @@ AI 终端文本定位依赖 `ripgrep` 的 `rg` 命令。`grep_project_text` 和 
 
 会话状态由 LangGraph `SqliteSaver` 持久化到 `.keygen/ai-terminal-checkpoints.sqlite`。同一个 `--thread` 可以跨终端进程恢复上下文；Textual 客户端内常用入口是 `/status` 查看统一状态、`/sessions [limit|all]` 查询会话、`/resume <thread-id-or-index>` 恢复会话和 `/new [thread-id]` 开新线程。候选列表不展示重复别名或低频调试命令。
 
+`/resume --task <thread-id-or-index>` 可将未完成目标及进度转入新线程，保留原会话，不复制授权或自动重放操作。同源最近一次成功执行仅在计划签名和运行证据仍匹配、七天内且无待核实项时作为复查线索。历史执行成功不能证明当前业务验收通过。
+
+[调试修复工作流](../architecture/AI调试修复工作流.md#失败归因与自动修复防重)区分定位失败、业务差异和证据不足。只有定位失败且候选与现场唯一绑定、通过原有检查时才允许尝试自动修改副本。同一失败证据下的同一方案只尝试一次。手动复验、未决核实和原件审批流程保持不变。
+
 线程状态包含当前 plan、当前 debug workspace 和最近输出目录，并在选择、运行、调试 plan 或工具返回相关路径时自动更新。模型调用前会通过 LangChain middleware 把这些状态注入 system message，减少重复路径输入和上下文误判。
 
 原始 plan 补丁应用使用 LangChain `HumanInTheLoopMiddleware` 做人机审批。当模型请求 `apply_debug_patch_after_approval` 时，Agent 图先中断并等待用户；用户在 AI 终端输入 `/approve` 才会通过 `Command(resume=...)` 恢复执行，终端会把 `approved: true` 注入工具参数。输入 `/reject <reason>` 会拒绝工具调用，并把拒绝原因返回给模型继续处理。
@@ -143,6 +147,14 @@ AI 服务注册进入当前 plan 集合配置或 plan 局部配置：
 修改 streaming 解析逻辑后运行 `python .\main.py self-check ai-stream`，先用本地 chunk、reasoning chunk 忽略、SDK 对象 chunk 和空流拒绝夹具验证解析器；真实模型回归按开发验证文档选择对应 plan。
 
 配置和示例按本地调试原文优先处理，可以保留 `api_key`、`api_key_env`、base_url、模型名和调用参数原文；工具不因字段敏感性自动脱敏或拒写。
+
+## 自动化运行边界
+
+AI 终端和专项 AI 不计价、不统计使用量，不主动请求用量尾帧。模型服务自带的原始响应仍按本地证据契约保存。终端只估算当前上下文是否能放下本次请求。账户表评测按业务数据和实际证据判定，缺少用量字段不影响结果。
+
+保留运行、轮次与工具调用标识，用于工作计划推进、验收及中断恢复。对需要核验的模型响应，检查工具参数和结束帧，缺少结束帧不能据此继续运行。
+
+[浏览器表单输入预检](../architecture/AI终端与交互式执行架构.md#浏览器表单输入预检)在质量复查时列出可确定的缺失变量。普通 AI 运行可按本次授权传入 `variable_overrides`，缺键会在派发前被拦截。独立验收禁止临时覆盖，按本次现场和输出裁决。脚本入口支持[浏览器页面及导出](../architecture/AI终端与交互式执行架构.md#浏览器独立验收)和 [Windows 窗口、控件及导出](../architecture/AI终端与交互式执行架构.md#windows-桌面独立验收)。
 
 ## 输出约束
 

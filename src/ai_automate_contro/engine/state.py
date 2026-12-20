@@ -31,11 +31,12 @@ class RunStateWriter:
     def mark_started(self) -> None:
         self.update(status="running", started_at=_now())
 
-    def mark_step_started(self, *, step: int, action: str, step_name: str) -> None:
+    def mark_step_started(self, *, step: int, top_level_step: int, action: str, step_name: str) -> None:
         self.update(
             status="running",
             current_step={
                 "step": step,
+                "top_level_step": top_level_step,
                 "action": action,
                 "step_name": step_name,
                 "status": "running",
@@ -43,11 +44,12 @@ class RunStateWriter:
             waiting=None,
         )
 
-    def mark_step_finished(self, *, step: int, action: str, step_name: str) -> None:
+    def mark_step_finished(self, *, step: int, top_level_step: int, action: str, step_name: str) -> None:
         self.update(
             status="running",
             current_step={
                 "step": step,
+                "top_level_step": top_level_step,
                 "action": action,
                 "step_name": step_name,
                 "status": "finished",

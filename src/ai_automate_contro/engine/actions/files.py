@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import csv
+from contextvars import ContextVar
 from copy import copy
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 import json
 import re
 from typing import Any
+
+
+json_write_observer = ContextVar("json_write_observer", default=None)
 
 
 EXCEL_A1_RE = re.compile(r"^[A-Za-z]{1,3}[1-9][0-9]*(?::[A-Za-z]{1,3}[1-9][0-9]*)?$")
@@ -17,6 +21,9 @@ def write_json_file(executor: Any, raw_path: str, value: Any, *, category: str =
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", encoding="utf-8") as file:
         json.dump(value, file, ensure_ascii=False, indent=indent)
+    observer = json_write_observer.get()
+    if category == "json" and observer is not None:
+        observer(executor.state.output_dir, output_path, value, indent)
     executor.state.logger.log("info", "json written", path=str(output_path))
 
 

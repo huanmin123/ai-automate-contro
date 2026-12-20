@@ -2016,6 +2016,8 @@ def self_check_langchain_tools(project_root: str | Path) -> dict[str, Any]:
         )
     )
 
+    checks.append(_check_debug_proposal_step_numbers())
+
     protected_tool = tool_by_name.get("apply_debug_patch_after_approval")
     protected_rejected = False
     protected_error = ""
@@ -2041,6 +2043,54 @@ def self_check_langchain_tools(project_root: str | Path) -> dict[str, Any]:
         "captured_calls": captured_calls,
         "checks": checks,
     }
+
+
+def _check_debug_proposal_step_numbers() -> dict[str, Any]:
+    from ai_automate_contro.ai.debug_fix import build_debug_fix_proposals
+    from ai_automate_contro.debug.run_failure_analysis import read_plan_step_context
+
+    failure = {"step": 4, "top_level_step": 2}
+    with tempfile.TemporaryDirectory(prefix="ai-tools-debug-step-") as directory:
+        path = Path(directory) / "plan.json"
+        loop = {"action": "foreach", "items": [1, 2], "steps": [{"action": "print", "message": "{{item}}"}]}
+        wait = {"action": "wait", "type": "selector", "selector": "#old"}
+        path.write_text(json.dumps({"steps": [loop, wait, wait, dict(wait, selector="#other")]}), encoding="utf-8")
+        browser = build_debug_fix_proposals(
+            {
+                "failed_step": failure,
+                "plan_context": read_plan_step_context(path, failure),
+                "dom_summaries": [{"elements": [{"tag": "button", "selector_hint": "#save"}]}],
+            },
+            path,
+            user_hint="save",
+        )
+        window = {"action": "desktop_window", "type": "focus", "title_contains": "old"}
+        path.write_text(json.dumps({"steps": [loop, window]}), encoding="utf-8")
+        desktop = build_debug_fix_proposals(
+            {
+                "failed_step": failure,
+                "plan_context": read_plan_step_context(path, failure),
+                "desktop_diagnostics": [
+                    {
+                        "step": number,
+                        "window": {"query": {"title_contains": "old"}, "near_matches": [{"window": {"title": title}}]},
+                    }
+                    for number, title in [(2, "wrong"), (4, "correct")]
+                ],
+            },
+            path,
+            user_hint="",
+        )
+    return _self_check_result(
+        name="debug_proposal_step_numbers",
+        passed=(
+            len(browser) == 1
+            and browser[0]["operation"] == {"op": "replace", "path": ["steps", 1, "selector"], "value": "#save"}
+            and len(desktop) == 1
+            and desktop[0]["operation"] == {"op": "replace", "path": ["steps", 1, "title_contains"], "value": "correct"}
+        ),
+        detail={"browser": browser, "desktop": desktop},
+    )
 
 
 def _self_check_plan_root(project_root: Path) -> Path:

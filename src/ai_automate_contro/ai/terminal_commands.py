@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from ai_automate_contro.ai.image_attachments import (
     attach_clipboard_images,
@@ -9,9 +10,6 @@ from ai_automate_contro.ai.image_attachments import (
 )
 from ai_automate_contro.ai.service import service_config_for_artifact
 from ai_automate_contro.ai.session_compression import (
-    AUTO_COMPRESS_TRIGGER_TOKENS,
-    MODEL_CONTEXT_TOKEN_LIMIT,
-    POST_COMPRESS_KEEP_TOKENS,
     count_ai_terminal_tokens,
     make_thread_id,
 )
@@ -25,17 +23,35 @@ from ai_automate_contro.ai.session_store import (
     session_index_path,
     update_ai_terminal_session_index,
 )
+from ai_automate_contro.ai.task_recovery import create_task_thread
 from ai_automate_contro.ai.work_plan import format_work_plan_for_terminal
 
 
 class AITerminalCommandsMixin:
+    def _context_window_status(self, estimated_tokens: int | None) -> dict:
+        budget = self.context_budget
+        last = self._request_budgets.get(self.thread_id)
+        return {
+            "model_context_token_limit": budget.context_window_tokens,
+            "max_output_tokens": budget.max_output_tokens,
+            "reasoning_effort": budget.reasoning_effort,
+            "graph_recursion_limit": self.graph_recursion_limit,
+            "estimated_usage_ratio": (
+                round(estimated_tokens / budget.context_window_tokens, 4) if estimated_tokens is not None else None
+            ),
+            "last_request": last,
+        }
+
     def do_status(self, _: str) -> None:
         """查看当前 AI 会话状态。"""
         messages = self._current_messages()
         self._sync_current_session_index()
         session = current_ai_terminal_session(self.checkpointer, self.thread_id, project_root=self.project_root)
         interrupts = self._current_interrupts()
-        estimated_tokens = count_ai_terminal_tokens(messages) if messages else 0
+        try:
+            estimated_tokens = count_ai_terminal_tokens(messages) if messages else 0
+        except Exception:
+            estimated_tokens = None
         payload = {
             "project_root": str(self.project_root),
             "service": self.config.service_name,
@@ -50,14 +66,7 @@ class AITerminalCommandsMixin:
             "checkpoint": session.to_dict() if session is not None else None,
             "messages": len(messages),
             "estimated_tokens": estimated_tokens,
-            "context_window": {
-                "model_context_token_limit": MODEL_CONTEXT_TOKEN_LIMIT,
-                "auto_compress_trigger_tokens": AUTO_COMPRESS_TRIGGER_TOKENS,
-                "post_compress_keep_tokens": POST_COMPRESS_KEEP_TOKENS,
-                "graph_recursion_limit": self.graph_recursion_limit,
-                "estimated_usage_ratio": round(estimated_tokens / MODEL_CONTEXT_TOKEN_LIMIT, 4),
-                "auto_compress_trigger_ratio": round(AUTO_COMPRESS_TRIGGER_TOKENS / MODEL_CONTEXT_TOKEN_LIMIT, 4),
-            },
+            "context_window": self._context_window_status(estimated_tokens),
             "pending_approval": bool(interrupts),
             "pending_attachments": [attachment.to_dict() for attachment in self._pending_attachments],
             "context_state": self._context_state(),
@@ -70,7 +79,8 @@ class AITerminalCommandsMixin:
         state = state_provider() if callable(state_provider) else {}
         items = state.get("items") if isinstance(state, dict) else []
         summary = state.get("summary") if isinstance(state, dict) else ""
-        self._emit_system_output(format_work_plan_for_terminal(items, summary=summary))
+        goal = state.get("goal") if isinstance(state, dict) else None
+        self._emit_system_output(format_work_plan_for_terminal(items, summary=summary, goal=goal))
 
     def do_sessions(self, arg: str) -> None:
         """列出已保存的 AI 会话：/sessions [limit|all] [--json]"""
@@ -101,9 +111,17 @@ class AITerminalCommandsMixin:
         self._emit_system_output(format_sessions_table(sessions))
 
     def do_resume(self, arg: str) -> None:
-        """恢复已保存的 AI 会话：/resume <thread-id-or-index>"""
+        """恢复会话，或用 /resume --task <thread-id-or-index> 单独恢复未完成的任务。"""
+        parts = arg.split(maxsplit=1)
+        task = parts[:1] == ["--task"]
         try:
-            next_thread_id = resolve_ai_terminal_session(self.checkpointer, arg, project_root=self.project_root)
+            if task and len(parts) == 1:
+                raise ValueError("用法：/resume --task <thread-id-or-index>")
+            next_thread_id = resolve_ai_terminal_session(
+                self.checkpointer, parts[1] if task else arg, project_root=self.project_root,
+            )
+            if task:
+                next_thread_id = create_task_thread(self, next_thread_id)
         except Exception as error:
             self._emit_error(error)
             return
@@ -115,6 +133,13 @@ class AITerminalCommandsMixin:
         session = current_ai_terminal_session(self.checkpointer, self.thread_id, project_root=self.project_root)
         self._runtime_context_state = dict(session.context_state) if session is not None else {}
         self._emit_system_output(f"AI 会话线程：{self.thread_id}")
+        if task:
+            self.do_plan("")
+            if entry := self._runtime_context_state.get("current_plan_path"):
+                self._emit_system_output(f"当前计划：{entry}")
+                if notice := self._run_notice(Path(entry)):
+                    self._emit_system_output(notice)
+            return
         if session is not None:
             self._emit_system_output(
                 f"消息数={session.message_count} checkpoint 数={session.checkpoint_count} "

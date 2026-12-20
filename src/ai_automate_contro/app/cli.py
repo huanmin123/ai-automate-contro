@@ -12,7 +12,7 @@ from ai_automate_contro.app.command_helpers import (
     print_validation_result,
     run_plan,
 )
-from ai_automate_contro.app.errors import format_error_for_terminal, print_cli_error
+from ai_automate_contro.app.errors import UserFacingError, format_error_for_terminal, print_cli_error
 from ai_automate_contro.app.parser import build_cplan_parser, build_parser
 from ai_automate_contro.debug.failure_prepare import (
     CPLAN_DEBUG_NEXT_ACTIONS,
@@ -34,7 +34,6 @@ from ai_automate_contro.plans.templates import (
     list_plan_templates,
     parse_template_param_pairs,
 )
-from ai_automate_contro.plans.validator import validate_plan_file
 from ai_automate_contro.support.paths import path_from_text
 
 
@@ -49,9 +48,35 @@ def run_cli(project_root: Path, argv: list[str] | None = None) -> int:
         return print_cli_error(error, project_root=project_root, surface=_cli_error_surface(argv))
 
 
+def _run_recovery(project_root: Path, args) -> int:
+    try:
+        from ai_automate_contro.ai.run_recovery import RunJournal
+
+        journal = RunJournal(project_root)
+        if args.recovery_command == "list":
+            payload = {"runs": journal.pending()}
+        elif args.recovery_command == "show":
+            payload = {"run": journal.get(args.run_id)}
+        elif args.recovery_command == "resolve":
+            payload = {"run": journal.reconcile(args.run_id, args.decision, args.evidence)}
+        else:
+            raise ValueError(args.recovery_command)
+    except Exception as error:
+        print_json({"ok": False, "error_type": type(error).__name__, "error": str(error)})
+        return 1
+    print_json({"ok": True, **payload})
+    return 0
+
+
 def _run_cli(project_root: Path, argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except UserFacingError as error:
+        if not parser.recovery_parser.selected:
+            raise
+        print_json({"ok": False, "error_type": type(error).__name__, "error": "\n".join(error.details) or str(error)})
+        return error.exit_code
 
     if args.command is None:
         from ai_automate_contro.client import run_textual_client
@@ -64,6 +89,8 @@ def _run_cli(project_root: Path, argv: list[str] | None = None) -> int:
         return browser_install_result
 
     if args.command == "ai":
+        if args.ai_command == "recovery":
+            return _run_recovery(project_root, args)
         if args.ai_command == "check":
             from ai_automate_contro.ai.terminal import check_ai_terminal_service
 
@@ -91,7 +118,7 @@ def _run_cli(project_root: Path, argv: list[str] | None = None) -> int:
                 app = AITerminal(project_root, service=args.service, thread_id=args.thread)
                 event_sink = _print_ai_ask_event_jsonl if args.events else None
                 try:
-                    result = app.ask_once(args.message, event_sink=event_sink)
+                    result = app.ask_once(args.message, event_sink=event_sink, acceptance_file=args.acceptance_file)
                 except Exception as error:
                     if args.json:
                         print_json(
@@ -108,6 +135,15 @@ def _run_cli(project_root: Path, argv: list[str] | None = None) -> int:
                         )
                         return 1
                     raise
+                if args.acceptance_file is not None:
+                    acceptance = result["acceptance"]
+                    if args.json:
+                        print_json(result, compact=args.compact)
+                    else:
+                        print(f"验收 {acceptance['verdict']} {acceptance['reason']}")
+                        if acceptance["report_path"]:
+                            print(acceptance["report_path"])
+                    return 0 if acceptance["verdict"] == "passed" else 1
                 if args.json:
                     print_json(result, compact=args.compact)
                 else:
@@ -762,6 +798,8 @@ def _analyze_latest_run_failure_for_cplan(
 
 
 def _validate_plan_for_cplan(project_root: str | Path, plan_path: str | Path) -> dict[str, object]:
+    from ai_automate_contro.plans.validator import validate_plan_file
+
     result = validate_plan_file(plan_path, project_root)
     return {
         "ok": result.ok,

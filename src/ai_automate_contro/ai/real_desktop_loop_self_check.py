@@ -207,7 +207,7 @@ def _run_real_loop(
         run_result = tool_results.get("run_plan", {})
         context_state = result.get("context_state") if isinstance(result.get("context_state"), dict) else {}
         plan_path = _context_or_tool_plan_path(context_state, tool_results)
-        output_dir = _context_or_tool_output_dir(context_state, run_result)
+        output_dir = _tool_output_dir(run_result)
         evidence = _local_evidence(plan_path, output_dir)
         checks = [
             _check("model_response_ok", bool(result.get("ok")), {"messages": result.get("messages")}),
@@ -601,10 +601,7 @@ def _context_or_tool_plan_path(context_state: dict[str, Any], tool_results: dict
     return ""
 
 
-def _context_or_tool_output_dir(context_state: dict[str, Any], run_result: dict[str, Any]) -> str:
-    raw = context_state.get("latest_output_dir")
-    if isinstance(raw, str) and raw:
-        return raw
+def _tool_output_dir(run_result: dict[str, Any]) -> str:
     for key in ("output_dir", "result", "latest_state"):
         value = run_result.get(key)
         if isinstance(value, str) and value:

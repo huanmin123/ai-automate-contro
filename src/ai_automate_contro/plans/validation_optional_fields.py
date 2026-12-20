@@ -188,7 +188,7 @@ def _validate_browser_input_fields(
     _validate_bool(step, "fallback_to_mouse", location, issues)
 
     raw_device = step.get("device")
-    if raw_device not in (None, "") and raw_device not in {"keyboard", "mouse", "scroll"}:
+    if raw_device not in (None, "") and raw_device not in ("keyboard", "mouse", "scroll"):
         return
     device = raw_device or _infer_browser_input_device(step_type)
     if device == "keyboard" and step_type not in {"press", "type", "down", "up"}:
