@@ -60,6 +60,7 @@ class Handbook(TestCase):
             self.assertIn(f"`{state}`", wait)
         self.assertIn("`selector` 默认等到 `visible`", wait)
         self.assertIn("`element_state` 必须显式传 `state`", wait)
+        self.assertIn("`different_from`", wait)
         for page in (wait, element):
             for term in ("enabled", "editable", "自动等待", "前置操作", "业务结果"):
                 self.assertIn(term, page)

@@ -22,6 +22,12 @@ def capture_failure_state(
     page_state_dir = state.output_dir / "failure-page-state"
     html_dir.mkdir(parents=True, exist_ok=True)
     page_state_dir.mkdir(parents=True, exist_ok=True)
+    _capture_failure_variables(
+        state,
+        step_number=step_number,
+        action=action,
+        step_name=step_name,
+    )
     browser_screenshot_enabled = _failure_screenshot_enabled(state, "browser_screenshot")
     screenshot_dir = state.output_dir / "failure-screenshots"
     if browser_screenshot_enabled:
@@ -131,6 +137,43 @@ def capture_failure_state(
         step=step,
         error=error,
     )
+
+
+def _capture_failure_variables(
+    state: RuntimeState,
+    *,
+    step_number: int,
+    action: str,
+    step_name: str,
+) -> None:
+    variables_dir = state.output_dir / "failure-variables"
+    variables_path = variables_dir / f"step-{step_number:03d}-{action}.json"
+    try:
+        variables_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "step": step_number,
+            "action": action,
+            "step_name": step_name,
+            "variables": state.variables,
+        }
+        with variables_path.open("w", encoding="utf-8") as file:
+            json.dump(payload, file, ensure_ascii=False, indent=2)
+        state.failure_variables.append(str(variables_path))
+        state.logger.log(
+            "warning",
+            "failure variables captured",
+            step=step_number,
+            step_name=step_name,
+            path=str(variables_path),
+        )
+    except Exception as variables_error:
+        state.logger.log(
+            "warning",
+            "failure variables capture failed",
+            step=step_number,
+            step_name=step_name,
+            error=str(variables_error),
+        )
 
 
 def capture_desktop_failure_state(

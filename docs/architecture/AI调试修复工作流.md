@@ -128,6 +128,7 @@ AI 终端应用补丁还必须经过 LangChain `HumanInTheLoopMiddleware`。模�
 - `failure-screenshots/`: 失败时的页面截图，用于判断视觉状态；默认关闭，只有 `config.failure_capture.browser_screenshot=true` 时生成。
 - `failure-html/`: 失败时的页面 HTML DOM，用于判断 selector、文本、表单和元素结构。
 - `failure-page-state/`: 失败时的 URL、title、browser、page、step 以及截图/HTML 路径。
+- `failure-variables/`: 失败时刻的变量快照，包含 step、action、step_name 和当时的全部变量值，用于核对本次输入与页面实际结果的关联。
 
 截图只能说明“用户看到什么”，HTML DOM 才能说明“自动化应该如何定位”。AI 终端分析失败时应优先调用 `analyze_latest_run_failure` 读取状态、日志、事件、失败 HTML、页面状态和桌面失败状态；只有配置开启时才读取失败截图。
 

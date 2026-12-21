@@ -48,6 +48,7 @@ def _wait_for_text(executor: Any, step: dict[str, Any]) -> None:
     locator = executor._locator(step)
     expected = str(step["text"])
     mode = step.get("mode", "contains")
+    baseline = _text_baseline(step)
     locator.wait_for(state=step.get("state", "visible"))
     target_page = executor._page(step)
     timeout_ms = int(step.get("timeout_ms", 15_000))
@@ -55,13 +56,15 @@ def _wait_for_text(executor: Any, step: dict[str, Any]) -> None:
     actual = ""
     while True:
         actual = locator.inner_text()
-        if mode == "contains" and expected in actual:
+        if actual.strip() != baseline and mode == "contains" and expected in actual:
             return
-        if mode == "equals" and actual.strip() == expected:
+        if actual.strip() != baseline and mode == "equals" and actual.strip() == expected:
             return
         now = target_page.evaluate("Date.now()")
         if int(now) - int(start) >= timeout_ms:
-            raise AssertionError(f"wait_for_text 失败。mode={mode}，expected={expected!r}，actual={actual!r}")
+            reason = "" if baseline is None else f"，different_from={baseline!r}，" + (
+                "文本仍等于基线" if actual.strip() == baseline else "不匹配期望")
+            raise AssertionError(f"wait_for_text 失败。mode={mode}，expected={expected!r}，actual={actual!r}{reason}")
         executor._wait_for_timeout(target_page, 200)
 
 
@@ -69,18 +72,55 @@ def _wait_for_count(executor: Any, step: dict[str, Any]) -> None:
     selector = step["selector"]
     expected = int(step["expected"])
     mode = step.get("mode", "equals")
+    baseline = _count_baseline(step)
     target_page = executor._page(step)
     timeout_ms = int(step.get("timeout_ms", 15_000))
     start = target_page.evaluate("Date.now()")
     while True:
         actual = executor._locator_for_selector(step, selector, index_field="count_index").count()
-        if mode == "equals" and actual == expected:
+        if actual != baseline and mode == "equals" and actual == expected:
             return
-        if mode == "gte" and actual >= expected:
+        if actual != baseline and mode == "gte" and actual >= expected:
             return
-        if mode == "lte" and actual <= expected:
+        if actual != baseline and mode == "lte" and actual <= expected:
             return
         now = target_page.evaluate("Date.now()")
         if int(now) - int(start) >= timeout_ms:
-            raise AssertionError(f"wait_for_count 失败。mode={mode}，expected={expected}，actual={actual}")
+            reason = "" if baseline is None else f"，different_from={baseline}，" + (
+                "数量仍等于基线" if actual == baseline else "不匹配期望")
+            raise AssertionError(f"wait_for_count 失败。mode={mode}，expected={expected}，actual={actual}{reason}")
         executor._wait_for_timeout(target_page, 200)
+
+
+_NO_BASELINE = object()
+
+
+def _different_from_value(step: dict[str, Any]) -> Any:
+    # 未提供或渲染为空时返回 _NO_BASELINE；渲染出的 None 是类型错误，不能当成未提供。
+    if "different_from" not in step:
+        return _NO_BASELINE
+    value = step["different_from"]
+    if isinstance(value, str) and not value.strip():
+        return _NO_BASELINE
+    return value
+
+
+def _text_baseline(step: dict[str, Any]) -> str | None:
+    value = _different_from_value(step)
+    if value is _NO_BASELINE:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ValueError(f"wait.different_from 必须是字符串或数字，实际类型为 {type(value).__name__}。")
+    return str(value).strip()
+
+
+def _count_baseline(step: dict[str, Any]) -> int | None:
+    value = _different_from_value(step)
+    if value is _NO_BASELINE:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ValueError(f"wait.different_from 必须是能转换为整数的值，实际类型为 {type(value).__name__}。")
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"wait.different_from 必须是能转换为整数的值，实际值为 {value!r}。") from None

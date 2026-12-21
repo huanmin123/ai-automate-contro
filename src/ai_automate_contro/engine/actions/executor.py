@@ -295,7 +295,7 @@ def _step_progress_summary(action: str, step: dict[str, Any]) -> str:
             "key",
             "index",
         ),
-        "wait": ("browser", "page", "type", "selector", "text", "url", "timeout_ms", "state"),
+        "wait": ("browser", "page", "type", "selector", "text", "url", "timeout_ms", "state", "different_from"),
         "capture": ("browser", "page", "type", "path", "full_page"),
         "read": ("type", "path", "sheet", "sheets", "range", "offset_rows", "limit_rows", "preview_rows", "max_cells", "output"),
         "write": ("type", "path", "sheet", "sheets", "range", "start_cell", "formula_columns"),

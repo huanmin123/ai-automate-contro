@@ -180,6 +180,7 @@ def execute_plan(
                 failure_screenshots=list(state.failure_screenshots),
                 failure_htmls=list(state.failure_htmls),
                 failure_page_states=list(state.failure_page_states),
+                failure_variables=list(state.failure_variables),
                 failure_desktop_screenshots=list(state.failure_desktop_screenshots),
                 failure_desktop_states=list(state.failure_desktop_states),
                 tags=list(plan.get("tags", [])),

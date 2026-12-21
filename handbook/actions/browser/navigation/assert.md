@@ -64,3 +64,40 @@
   "expected": "ready"
 }
 ```
+
+## 残留提示与本次输入关联
+
+`assert type=text` 读取页面当前文本并立即比较，不会等待文本出现。页面在上一次提交后残留的“提交成功”类提示不会自动消失，`contains` 这类泛化文本断言无法区分本次结果与上次残留。
+
+确认业务结果时，让断言绑定本次输入：先 `wait` 等待包含本次单号的文本，再 `extract` 提取留档，最后断言页面文本包含本次输入变量。注意 `contains` 是子串判断：本次单号是残留单号的子串时（例如本次 `ORD-2`、残留 `已提交:ORD-20`）仍会误通过，需要唯一匹配时用 `equals`。
+
+```json
+[
+  {
+    "action": "wait",
+    "type": "text",
+    "browser": "main",
+    "selector": "#status",
+    "text": "{{order_id}}",
+    "mode": "contains",
+    "timeout_ms": 5000
+  },
+  {
+    "action": "extract",
+    "type": "text",
+    "browser": "main",
+    "selector": "#status",
+    "output": { "as": "status_text" }
+  },
+  {
+    "action": "assert",
+    "type": "text",
+    "browser": "main",
+    "selector": "#status",
+    "expected": "{{order_id}}",
+    "mode": "contains"
+  }
+]
+```
+
+页面提示不包含本次单号时，`wait` 超时失败而不是误通过。失败现场会保存 `output/<run>/failure-variables/` 变量快照，核对本次输入时优先读取它；页面实际文本见 `failure-html/` 和 `failure-page-state/`。需要等页面离开旧值时，用 `wait` 的 `different_from`，见 [wait](wait.md) 的基线排除。

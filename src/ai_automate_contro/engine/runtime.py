@@ -70,6 +70,7 @@ class RuntimeState:
     failure_screenshots: list[str] = field(default_factory=list)
     failure_htmls: list[str] = field(default_factory=list)
     failure_page_states: list[str] = field(default_factory=list)
+    failure_variables: list[str] = field(default_factory=list)
     failure_desktop_screenshots: list[str] = field(default_factory=list)
     failure_desktop_states: list[str] = field(default_factory=list)
     downloads: list[str] = field(default_factory=list)

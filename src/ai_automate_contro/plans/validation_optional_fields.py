@@ -35,6 +35,7 @@ from ai_automate_contro.plans.validation_desktop_fields import (
     _validate_open_desktop_fields,
 )
 from ai_automate_contro.plans.validation_field_helpers import (
+    _is_template,
     _validate_bool,
     _validate_enum,
     _validate_int,
@@ -71,7 +72,12 @@ def validate_optional_field_values(
             _validate_enum(step, "state", {"load", "domcontentloaded", "networkidle"}, location, issues)
         if step_type == "function":
             _validate_string(step, "js", location, issues)
+        if step_type == "text":
+            _validate_enum(step, "mode", {"contains", "equals"}, location, issues)
+        if step_type == "count":
+            _validate_enum(step, "mode", {"equals", "gte", "lte"}, location, issues)
         _validate_int(step, "timeout_ms", location, issues, minimum=0)
+        _validate_wait_different_from(step, step_type, location, issues)
         return
     if action == "network":
         _validate_network_fields(step, step_type, location, issues)
@@ -219,3 +225,45 @@ def _infer_browser_input_device(step_type: Any) -> str | None:
     if step_type in {"into_view", "by"}:
         return "scroll"
     return None
+
+
+def _validate_wait_different_from(
+    step: dict[str, Any],
+    step_type: Any,
+    location: str,
+    issues: list[ValidationIssue],
+) -> None:
+    if "different_from" not in step:
+        return
+    if step_type not in {"text", "count"}:
+        issues.append(ValidationIssue(location, f"wait.different_from 仅支持 type=text/count，当前 type={step_type or 'time'}"))
+        return
+    value = step["different_from"]
+    if _is_template(value):
+        return
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        issues.append(ValidationIssue(location, f"wait.different_from 必须是非空字符串或数字，实际类型为 {type(value).__name__}"))
+        return
+    if isinstance(value, str) and not value.strip():
+        issues.append(ValidationIssue(location, "wait.different_from 不能是空字符串"))
+        return
+    expected = step.get("text" if step_type == "text" else "expected")
+    mode = step.get("mode", "equals" if step_type == "count" else "contains")
+    if mode != "equals" or _is_template(expected):
+        return
+    expected_int, value_int = _int_or_none(expected), _int_or_none(value)
+    if step_type == "count" and expected_int is not None and value_int is not None:
+        same = expected_int == value_int
+    else:
+        same = str(expected).strip() == str(value).strip()
+    if same:
+        issues.append(ValidationIssue(location, "wait.different_from 等于期望值且 mode=equals，条件永远无法满足"))
+
+
+def _int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None

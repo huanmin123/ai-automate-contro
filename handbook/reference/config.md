@@ -80,7 +80,7 @@
 - `browser_screenshot`: 布尔值。默认 `false`。为 `true` 时，浏览器步骤失败会写入 `output/<run>/failure-screenshots/`。
 - `desktop_screenshot`: 布尔值。默认 `false`。为 `true` 时，桌面步骤失败会写入 `output/<run>/failure-desktop-screenshots/`。
 
-无论是否开启截图，浏览器失败仍会保存 `failure-html/` 和 `failure-page-state/`；桌面失败仍会保存 `failure-desktop-state/`。
+无论是否开启截图，任何 action 失败都会保存 `failure-html/`、`failure-page-state/` 和 `failure-variables/`（失败时刻的变量快照，包含 step、action、step_name 与全部变量值）；桌面失败仍会保存 `failure-desktop-state/`。
 
 ## desktop.ocr
 
