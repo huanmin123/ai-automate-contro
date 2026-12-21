@@ -46,7 +46,8 @@ class AgentLibrary(unittest.IsolatedAsyncioTestCase):
         async with self.session() as session:
             tools = (await session.list_tools()).tools
             self.assertEqual({tool.name for tool in tools}, {
-                "plan_search", "plan_match", "plan_run", "plan_diagnose", "plan_repair",
+                "plan_search", "plan_match", "plan_preflight", "plan_run", "plan_diagnose", "plan_repair",
+                "plan_batch_status", "plan_batch_next",
             })
             for tool in tools:
                 self.assertFalse(tool.inputSchema["additionalProperties"])
@@ -65,6 +66,40 @@ class AgentLibrary(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(extra.isError)
             self.assertFalse(list(self.root.rglob("output")))
 
+    async def test_read_only_preflight_and_fresh_run_checks(self):
+        plan = json.loads(self.second.read_text(encoding="utf-8"))
+        plan["variables"].update(count=1, flag=True, items=[1], last="reserved", plan_dir="reserved",
+                                 default="{{label}}")
+        self.second.write_text(json.dumps(plan), encoding="utf-8")
+        async with self.session() as session:
+            args = dict(request_id="check", plan_id="p2", variables={"label": "ok"})
+            result = await session.call_tool("plan_preflight", args)
+            self.assertFalse(result.isError, result)
+            self.assertEqual(result.structuredContent, dict(
+                request_id="check", status="passed",
+                variable_types=dict(label="string", count="number", flag="boolean", default="string"),
+            ))
+            for change, reason in (
+                (dict(plan_id="p1"), "manual_confirm"),
+                (dict(plan_id="p3"), "未知 plan_id"),
+                (dict(variables={"items": 1}), "有限数值"),
+                (dict(variables={"plan_dir": "x"}), "内置变量"),
+                (dict(variables={"last": "x"}), "内置变量"),
+                (dict(variables={"count": True}), "类型不匹配"),
+                (dict(variables={"label": "text {{"}), "模板"),
+            ):
+                reply = await session.call_tool("plan_preflight", {**args, **change})
+                self.assertTrue(reply.isError, reply)
+                self.assertEqual(reply.structuredContent["status"], "rejected")
+                self.assertIn(reason, reply.structuredContent["error"])
+            self.assertFalse(list(self.root.rglob("output")))
+            plan["steps"].append(dict(action="manual_confirm", prompt="stop"))
+            self.second.write_text(json.dumps(plan), encoding="utf-8")
+            reply = await session.call_tool("plan_run", args)
+            self.assertEqual(reply.structuredContent["status"], "rejected")
+            self.assertIn("manual_confirm", reply.structuredContent["error"])
+            self.assertFalse(list(self.root.rglob("output")))
+
     async def test_explicit_reuse_and_preflight(self):
         async with self.session() as session:
             result = await session.call_tool("plan_search", dict(request_id="tag", query="ready"))
@@ -81,6 +116,8 @@ class AgentLibrary(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse((self.second.parent / "output" / f"agent-{key}").exists())
                 args = dict(request_id=key, plan_id=suggestion["selected_id"],
                             variables=suggestion["matches"][0]["variables"])
+                checked = await session.call_tool("plan_preflight", args)
+                self.assertFalse(checked.isError, checked)
                 reply = await session.call_tool("plan_run", args)
                 self.assertFalse(reply.isError, reply)
                 output = self.second.parent / "output"

@@ -1,26 +1,18 @@
 """Inspect local executor records without settling or retrying the journal entry."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import stat
 
-from ai_automate_contro.ai.run_turn import unique_fields
+from ai_automate_contro.support.evidence_json import decode_evidence_json
 
 
 _FINAL = {"passed", "failed", "stopped"}
 _STATES = _FINAL | {"created", "running", "waiting"}
 
 
-def _invalid_number(value: str):
-    raise ValueError(f"无效 JSON 数值 {value}")
-
-
 def read_evidence_json(path: Path) -> object:
-    data = json.loads(path.read_bytes(), object_pairs_hook=unique_fields, parse_constant=_invalid_number)
-    # Reject exponent overflow and lone surrogates before using either report.
-    json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    return data
+    return decode_evidence_json(path.read_bytes())
 
 
 def _read(record: dict, filename: str, statuses: set[str]) -> dict:

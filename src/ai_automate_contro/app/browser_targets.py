@@ -71,8 +71,31 @@ _MATCH = """(nodes, {node, type, role}) => {
         (node.type || '') === type && (node.getAttribute('role') || '') === role;
 }"""
 
+# Match the full page first, then bind the unique result to an observed handle.
+# Playwright's select_option(value=...) also matches option labels.
+_MATCH_FIELD = """(nodes, {observed, value}) => {
+    const visible = """ + _VISIBLE + """;
+    if (nodes.length !== 1) return {error: '标签没有唯一匹配项'};
+    const node = nodes[0];
+    const target = observed.find(item => item.node === node);
+    if (!target || !visible(node) || node.type !== target.type ||
+        (node.getAttribute('role') || '') !== target.role)
+        return {error: '控件未观察、不可见或已变化'};
+    if (node.matches(':disabled, [readonly], [aria-readonly="true" i]') ||
+        node.closest('[inert], [aria-disabled="true" i]'))
+        return {error: '控件已禁用或只读'};
+    if (node instanceof HTMLSelectElement) {
+        if (node.multiple) return {error: '不支持多选下拉框'};
+        const matches = Array.from(node.options).filter(opt => opt.value === value || opt.label === value);
+        if (matches.length !== 1 || matches[0].value !== value || matches[0].matches(':disabled'))
+            return {error: '下拉选项值不存在、不唯一或已禁用'};
+    }
+    return {ref: target.ref};
+}"""
+
+_TEXT_TYPES = {"text", "search", "email", "url", "tel"}
 _FILL_TYPES = {
-    "text", "search", "email", "url", "tel", "number", "date", "month", "week",
+    *_TEXT_TYPES, "number", "date", "month", "week",
     "time", "datetime-local", "range", "color",
 }
 
@@ -142,3 +165,21 @@ class Targets:
         if not page.locator(target.selector).evaluate_all(_MATCH, expected):
             raise ValueError("目标不唯一、不可见或已变化，请重新观察")
         return target.selector, target.handle
+
+    def resolve_field(self, page: Page, label: str, value: str) -> tuple[str, str, ElementHandle]:
+        if not label.strip():
+            raise ValueError("表单标签不能为空")
+        observed = [
+            dict(ref=ref, node=target.handle, type=target.type, role=target.role)
+            for ref, target in self._targets.items()
+        ]
+        result = page.get_by_label(label, exact=True).evaluate_all(_MATCH_FIELD, dict(observed=observed, value=value))
+        if "error" in result:
+            raise ValueError(f"表单字段 {label!r}：{result['error']}")
+        ref = result["ref"]
+        target = self._targets[ref]
+        if target.tag == "select":
+            return ref, "select", target.handle
+        if target.tag == "textarea" or (target.tag == "input" and target.type in _TEXT_TYPES):
+            return ref, "fill", target.handle
+        raise ValueError(f"表单字段 {label!r} 不是文本输入框、文本域或单选下拉框")

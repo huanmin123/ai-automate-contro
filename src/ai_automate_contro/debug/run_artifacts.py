@@ -8,6 +8,7 @@ from typing import Any
 from ai_automate_contro.debug.workspace_io import is_relative_to
 from ai_automate_contro.plans.artifacts import list_output_artifacts
 from ai_automate_contro.plans.packages import find_latest_run_output
+from ai_automate_contro.support.evidence_json import decode_evidence_json
 from ai_automate_contro.support.paths import path_from_text
 
 
@@ -29,13 +30,19 @@ TEXT_ARTIFACT_SUFFIXES = {
 }
 
 
+def read_run_record_if_exists(path: Path) -> Any | None:
+    if not path.exists():
+        return None
+    return decode_evidence_json(path.read_text(encoding="utf-8"))
+
+
 def read_latest_run_state_tool(resolve_plan_path: Any, plan_path: str | Path) -> dict[str, Any]:
     resolved_plan_path = resolve_plan_path(plan_path)
     output_dir = find_latest_run_output(resolved_plan_path.parent)
     if output_dir is None:
         return {"ok": True, "output_dir": "", "state": None}
     state_path = output_dir / "state.json"
-    state = read_json_if_exists(state_path)
+    state = read_run_record_if_exists(state_path)
     return {
         "ok": True,
         "output_dir": str(output_dir),
@@ -81,6 +88,13 @@ def read_run_log_tool(
     }
 
 
+def _decode_record(line: str) -> Any:
+    try:
+        return decode_evidence_json(line)
+    except (ValueError, RecursionError):
+        return {"raw": line}
+
+
 def read_run_events_tool(
     resolve_run_output_dir: Any,
     plan_path: str | Path,
@@ -92,12 +106,7 @@ def read_run_events_tool(
     events_path = run_output_dir / "events.jsonl"
     resolved_lines = clamp_count(lines, max_count=MAX_RUN_EVENT_LINES)
     tail, earlier = _optional_tail(events_path, resolved_lines)
-    events: list[Any] = []
-    for line in tail:
-        try:
-            events.append(json.loads(line))
-        except json.JSONDecodeError:
-            events.append({"raw": line})
+    events = [_decode_record(line) for line in tail]
     return {
         "ok": earlier is not None,
         "output_dir": str(run_output_dir),
@@ -295,10 +304,7 @@ def read_jsonl_tail(path: Path, count: int) -> list[dict[str, Any]]:
     if not path.exists():
         return events
     for line in tail_lines(path, count):
-        try:
-            value = json.loads(line)
-        except json.JSONDecodeError:
-            value = {"raw": line}
+        value = _decode_record(line)
         if isinstance(value, dict):
             events.append(value)
         else:

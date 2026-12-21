@@ -11,6 +11,26 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+sys.path.insert(0, str(ROOT / "src"))
+
+from ai_automate_contro.app.agent_repair import _check_desktop_target
+
+
+class DesktopEvidence(unittest.TestCase):
+    def test_window_hint_and_ambiguity(self):
+        state = Path(self.enterContext(TemporaryDirectory())) / "state.json"
+        diagnosis = dict(desktop_state=str(state), target="window")
+        windows = [dict(score=89, window=dict(title="Order " + name, process_name="editor"))
+                   for name in ("A", "B")]
+        state.write_text(json.dumps(dict(diagnostics=dict(window=dict(near_matches=windows)))), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "唯一"):
+            _check_desktop_target(diagnosis, "order")
+        state.write_text(json.dumps(dict(diagnostics=dict(window=dict(near_matches=windows[:1])))), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "不匹配"):
+            _check_desktop_target(diagnosis, "delete")
+        _check_desktop_target(diagnosis, "order")
+
+
 class AgentRepair(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -82,6 +102,26 @@ class AgentRepair(unittest.IsolatedAsyncioTestCase):
             repeated = await self.call(session, "plan_repair", "duplicate", rejected=True, **args)
             self.assertTrue(repeated["duplicate"])
             self.assertEqual(self.original.read_bytes(), before)
+
+    async def test_ambiguous_or_unrelated_target(self):
+        for index, (html, hint, reason) in enumerate((
+            ("<button name=save>Save</button><button name=save>Save</button>", "save", "未唯一"),
+            ("<button id=first name=save aria-label=Save>Save</button><button name=save>Save</button>",
+             "save", "未唯一"),
+            ("<button id=save>Save</button><div id=save></div>", "save", "未唯一"),
+            ("<input id=email name=email placeholder=email autocomplete=email>", "delete", "不匹配"),
+        )):
+            run_id = f"case-{index}"
+            with self.subTest(html=html):
+                plan = json.loads(self.original.read_bytes())
+                plan["steps"][1]["url"] = "data:text/html," + html
+                self.original.write_text(json.dumps(plan), encoding="utf-8")
+                async with self.session() as session:
+                    await self.call(session, "plan_run", run_id, variables={})
+                    rejected = await self.call(session, "plan_repair", "fix", run_request_id=run_id,
+                                               user_hint=hint, rejected=True)
+                    self.assertIn(reason, rejected["error"])
+                    self.assertFalse((self.original.parent / "output/debug").exists())
 
     async def test_business_assertion_preserved(self):
         before = self.business.read_bytes()

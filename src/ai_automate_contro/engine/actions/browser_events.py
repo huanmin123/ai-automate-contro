@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from ai_automate_contro.engine.output_contract import publish_step_output
+from ai_automate_contro.plans.browser_guards import check_download_options
 
 
 BROWSER_TRIGGER_EVENT_TYPES = {"download", "file_chooser", "popup", "request", "response"}
@@ -29,6 +33,7 @@ def browser_trigger_event(executor: Any, step: dict[str, Any]) -> None:
 
 
 def _capture_download(executor: Any, step: dict[str, Any], *, event_label: str) -> None:
+    check_download_options(step, rendered=True)
     target_page = executor._page(step)
     trigger = step.get("trigger")
     if not trigger:
@@ -38,10 +43,25 @@ def _capture_download(executor: Any, step: dict[str, Any], *, event_label: str) 
     download = download_info.value
     output_path = executor._resolve_output_path(step["path"], category="downloads")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    download.save_as(str(output_path))
+    with NamedTemporaryFile(dir=output_path.parent, suffix=".part", delete=False) as temporary:
+        staged_path = Path(temporary.name)
+    try:
+        download.save_as(str(staged_path))
+        size = staged_path.stat().st_size
+        with staged_path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        minimum = step.get("min_bytes", 1)
+        if size < minimum:
+            raise ValueError(f"{event_label} 校验失败：bytes={size} min_bytes={minimum} sha256={digest}")
+        expected = step.get("expected_sha256")
+        if expected is not None and digest != expected.lower():
+            raise ValueError(f"{event_label} 校验失败：bytes={size} sha256={digest} expected_sha256={expected}")
+        staged_path.replace(output_path)
+    finally:
+        staged_path.unlink(missing_ok=True)
     executor.state.downloads.append(str(output_path))
     publish_step_output(executor, step, str(output_path), action="event")
-    executor.state.logger.log("info", "download saved", path=str(output_path))
+    executor.state.logger.log("info", "download saved", path=str(output_path), bytes=size, sha256=digest)
 
 
 def _capture_file_chooser(executor: Any, step: dict[str, Any], *, event_label: str) -> None:

@@ -3,21 +3,24 @@ from __future__ import annotations
 from typing import Any
 
 from ai_automate_contro.engine.output_contract import publish_step_output
+from ai_automate_contro.plans.browser_guards import check_challenge_options
 
 
 def detect_challenge(executor: Any, step: dict[str, Any]) -> None:
+    check_challenge_options(step, rendered=True)
     target_page = executor._page(step)
     matches: list[dict[str, Any]] = []
-    for rule in step.get("rules", []):
+    for rule in step["rules"]:
         rule_type = rule.get("type", "selector_visible")
         label = rule.get("label", rule_type)
         matched = False
 
         if rule_type == "selector_visible":
             locator = target_page.locator(rule["selector"])
-            if locator.count() > 0:
-                target = locator.nth(int(rule["index"])) if "index" in rule else locator.first
-                matched = target.is_visible()
+            if "index" in rule:
+                matched = locator.nth(int(rule["index"])).is_visible()
+            else:
+                matched = any(locator.nth(i).is_visible() for i in range(locator.count()))
         elif rule_type == "selector_exists":
             matched = target_page.locator(rule["selector"]).count() > 0
         elif rule_type == "text_contains":
@@ -26,8 +29,6 @@ def detect_challenge(executor: Any, step: dict[str, Any]) -> None:
                 matched = str(rule["text"]) in locator.first.inner_text()
         elif rule_type == "url_contains":
             matched = str(rule["value"]) in target_page.url
-        else:
-            raise ValueError(f"Unsupported challenge rule type: {rule_type}")
 
         if matched:
             matches.append(
@@ -53,3 +54,5 @@ def detect_challenge(executor: Any, step: dict[str, Any]) -> None:
         labels=result["labels"],
         output=step.get("output", {}),
     )
+    if matches and step.get("on_match", "report") == "fail":
+        raise RuntimeError(f"detect_challenge 命中验证规则：{result['labels']}")

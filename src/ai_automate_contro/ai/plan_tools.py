@@ -23,6 +23,7 @@ from ai_automate_contro.plans.packages import (
 )
 from ai_automate_contro.plans.templates import create_plan_package_from_template
 from ai_automate_contro.plans.validator import ValidationIssue, validate_plan_file
+from ai_automate_contro.support.evidence_json import decode_evidence_json
 from ai_automate_contro.support.jsonc import loads_jsonc, load_jsonc
 from ai_automate_contro.support.paths import is_absolute_path_text, path_from_text
 from ai_automate_contro.support.utils import make_timestamp, sanitize_name
@@ -366,7 +367,7 @@ def _current_run_state(directory: Path | None, entry: Path, name: str) -> dict[s
         return {"ok": True, "output_dir": "", "state": None}
     identity = {"output_dir": str(directory), "plan_path": str(entry), "run_name": name}
     try:
-        state = json.loads((directory / "state.json").read_text(encoding="utf-8"))
+        state = decode_evidence_json((directory / "state.json").read_text(encoding="utf-8"))
         if not isinstance(state, dict) or any(state.get(k) != v for k, v in identity.items()):
             raise ValueError("state.json 与本次运行不匹配")
         if state.get("status") not in ("created", "running", "waiting", "failed", "stopped", "passed"):

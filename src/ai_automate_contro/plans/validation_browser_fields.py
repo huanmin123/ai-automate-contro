@@ -191,6 +191,13 @@ def _validate_extract_fields(
     location: str,
     issues: list[ValidationIssue],
 ) -> None:
+    if step_type == "paged_table":
+        from ai_automate_contro.plans.paged_table import check_page_options
+
+        try:
+            check_page_options(step, rendered=False)
+        except ValueError as exc:
+            issues.append(ValidationIssue(location, str(exc)))
     if step_type == "aria_snapshot":
         _validate_int(step, "timeout", location, issues, minimum=0)
         _validate_int(step, "depth", location, issues, minimum=0)

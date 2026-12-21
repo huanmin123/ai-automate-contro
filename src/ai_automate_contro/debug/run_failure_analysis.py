@@ -14,6 +14,7 @@ from ai_automate_contro.debug.run_artifacts import (
     clamp_count,
     read_json_if_exists,
     read_jsonl_tail,
+    read_run_record_if_exists,
     read_text_preview,
     tail_lines,
 )
@@ -33,8 +34,8 @@ def analyze_latest_run_failure_tool(
     run_output_dir = resolve_run_output_dir(resolved_plan_path, output_dir)
     resolved_log_lines = clamp_count(log_lines, max_count=MAX_RUN_LOG_LINES)
     resolved_event_lines = clamp_count(event_lines, max_count=MAX_RUN_EVENT_LINES)
-    state = read_json_if_exists(run_output_dir / "state.json")
-    result = read_json_if_exists(run_output_dir / "result.json")
+    state = read_run_record_if_exists(run_output_dir / "state.json")
+    result = read_run_record_if_exists(run_output_dir / "result.json")
     events = read_jsonl_tail(run_output_dir / "events.jsonl", resolved_event_lines)
     commands = read_jsonl_tail(run_output_dir / "commands.jsonl", resolved_event_lines)
     log_tail = tail_lines(run_output_dir / "run.log", resolved_log_lines) if (run_output_dir / "run.log").exists() else []

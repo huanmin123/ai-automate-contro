@@ -199,6 +199,62 @@ class BlindTests(unittest.TestCase):
         with self.assertRaises(p.live.ProbeError):
             self.t.allowed("validate_plan", dict(plan_path='{"ref":"abcd1234","path":"../other"}'))
 
+    def test_revoked_review_requires_adjacent_failure(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        guard = p.BlindTransport("fake-isolated-secret", self.t)
+        name, code, path = "review_plan_quality", "abcd1234", str(self.t.path)
+        turn = SimpleNamespace(shown_plan_refs={(name, code)}, plan_reference=None)
+        guard.browser_turn = turn
+        ctx = p.base.current_turn.set(turn)
+        self.addCleanup(p.base.current_turn.reset, ctx)
+        offer = dict(ref=code, plan_path=path)
+        guard.previous_review = (turn, 1, "first", offer, 0)
+        guard.responses = 2
+        original = dict(plan_path={"ref": code}, user_request="检查库存")
+        args = dict(original, plan_path=json.dumps(original["plan_path"]))
+        raw = json.dumps(original)
+        p.save(self.root, "reply-01", dict(names=[name], id="first", offer=offer, arguments={"0": raw}))
+        p.save(self.root, "reference-01", offer)
+        failed = dict(ok=False, plan_path=path)
+        trace = dict(name=name, args=dict(original, plan_path=path), result=failed)
+        call = dict(id="first", function=dict(name=name, arguments=raw))
+        assistant = dict(role="assistant", tool_calls=[call])
+        result = dict(role="tool", tool_call_id="first", content=json.dumps(failed))
+
+        def attempt(tool=name, identifier="second", fields=args, receipt=result):
+            request = p.base.httpx.Request("POST", p.live.BASE, json=dict(messages=[assistant, receipt]))
+            guard.reject_unoffered_string(request, tool, identifier, fields)
+
+        with self.assertRaises(p.live.ProbeError):
+            attempt()
+        self.t.trace.append(trace)
+        for change in [dict(tool="run_plan"), dict(identifier="first"),
+                       dict(fields=dict(args, plan_path='{"ref":"bbbbbbbb"}')),
+                       dict(fields=dict(args, user_request=[])), dict(receipt=dict(result, tool_call_id="other"))]:
+            with self.subTest(change=change), self.assertRaises(p.live.ProbeError):
+                attempt(**change)
+        for obj, key, value in [(guard, "responses", 3), (guard, "browser_turn", object()),
+                                (turn, "shown_plan_refs", set()), (guard, "reference", object())]:
+            with patch.object(obj, key, value), self.assertRaises(p.live.ProbeError):
+                attempt()
+        for change in [dict(ok=True), dict(plan_path="elsewhere")]:
+            with patch.dict(failed, change), self.assertRaises(p.live.ProbeError):
+                attempt()
+        with patch.object(Path, "exists", return_value=True), self.assertRaises(p.live.ProbeError):
+            attempt()
+        self.assertIsNone(self.t.pending_rejection)
+        attempt()
+        with self.assertRaisesRegex(p.live.ProbeError, "reached dispatch"):
+            self.t.invoke(name, self.fail, **trace["args"])
+        retry = dict(id="second", function=dict(name=name, arguments=json.dumps(args)))
+        feedback = dict(tool=name, ok=False, executed=True, error_type="invalid_arguments")
+        with self.assertRaises(p.live.ProbeError):
+            guard.verify_rejection([dict(role="assistant", tool_calls=[retry]),
+                                    dict(role="tool", tool_call_id="second", content=json.dumps(feedback))])
+        self.assertFalse(list(self.root.glob("rejected-revoked-*.json")))
+        self.assertIsNotNone(self.t.pending_rejection)
+
     def test_encoded_reference_requires_offer_and_paired_feedback(self):
         from types import SimpleNamespace
         guard = p.BlindTransport("fake-isolated-secret", self.t)
@@ -367,7 +423,15 @@ class BlindTests(unittest.TestCase):
             self.assertFalse(feedback["executed"])
             self.assertEqual(feedback["error_type"], "invalid_arguments")
             yield "validate_plan", target
-            yield "review_plan_quality", dict(target, user_request=request, evidence_summary=f"inspect_web_page {url}")
+            review = "review_plan_quality"
+            tool = next(t["function"] for t in model.requests[-1]["tools"] if t["function"]["name"] == review)
+            code, = tool["parameters"]["properties"]["plan_path"]["anyOf"][1]["properties"]["ref"]["enum"]
+            fields = dict(user_request=request, evidence_summary=f"inspect_web_page {url}")
+            yield review, dict(fields, plan_path={"ref": code}, planned_output_path="wrong.txt")
+            self.assertIs(json.loads(model.requests[-1]["messages"][-1]["content"])["ok"], False)
+            yield review, dict(fields, plan_path=json.dumps({"ref": code}))
+            self.assertIs(json.loads(model.requests[-1]["messages"][-1]["content"])["executed"], False)
+            yield review, dict(target, **fields)
             yield "run_plan", dict(plan_path=json.dumps({"ref": "abcd1234"}))
             self.assertIs(json.loads(model.requests[-1]["messages"][-1]["content"])["executed"], False)
             yield "run_plan", target
@@ -383,6 +447,16 @@ class BlindTests(unittest.TestCase):
         self.assertTrue(_single_request(self.root, self.t.path))
         self.assertEqual(report["executions"], 1)
         self.assertEqual(len(list(self.root.glob("rejected-string-*.json"))), 2)
+        evidence, = self.root.glob("rejected-revoked-*.json")
+        rejection = p.loop.read(evidence)
+        index = rejection["tool_index"]
+        self.assertFalse(p.loop.read(self.root / f"tool-{index:02}.json")["result"]["ok"])
+        corrected = p.loop.read(self.root / f"tool-{index+1:02}.json")
+        self.assertEqual(corrected["name"], "review_plan_quality")
+        self.assertEqual(corrected["args"]["plan_path"], str(self.t.path))
+        self.assertTrue(corrected["result"]["ok"])
+        self.assertFalse(json.loads(rejection["pair"][1]["content"])["executed"])
+        self.assertFalse((self.root / f"reference-{rejection['reply']+1:02}.json").exists())
         marker = p.loop.read(self.root / "browser-request.json")
         grep = p.loop.read(self.root / "grep-request.json")
         self.assertEqual(grep["number"], 1)

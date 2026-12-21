@@ -35,6 +35,7 @@ ACTION_TYPES: dict[str, set[str]] = {
         "count",
         "all_texts",
         "all_values",
+        "paged_table",
         "table",
         "frames",
         "url",

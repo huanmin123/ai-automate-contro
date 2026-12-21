@@ -4,10 +4,12 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from ai_automate_contro.ai import terminal_tools as tools
+from ai_automate_contro.ai import plan_tools
 from ai_automate_contro.debug.workspace_lifecycle import create_debug_workspace
 from ai_automate_contro.engine.actions import files
 from ai_automate_contro.plans.loader import load_plan
@@ -157,6 +159,37 @@ class Receipts(unittest.TestCase):
         debug = tools.run_debug_plan_tool(self.root, workspace=workspace.root)
         self.assertTrue(debug["ok"], debug)
         self.assertNotIn("write_receipts", debug)
+
+    def test_failed_execution_keeps_original_error_with_bad_state(self):
+        original = plan_tools.execute_plan
+        fail = dict(action="read", type="json", path="missing.json", output={"as": "value"})
+
+        def corrupt_after_execution(*args, **kwargs):
+            try:
+                return original(*args, **kwargs)
+            finally:
+                path = kwargs["output_dir"] / "state.json"
+                state = json.loads(path.read_bytes())
+                self.assertEqual(state["status"], "failed")
+                path.write_text(json.dumps(state)[:-1] + ',"status":"passed"}', encoding="utf8")
+
+        with patch.object(plan_tools, "execute_plan", corrupt_after_execution):
+            response = self.execute(self.write, fail)
+        self.assertFalse(response["ok"])
+        self.assertIn("missing.json", response["error"])
+        self.assertEqual(response["write_receipts"]["items"], [item("text/a.txt")])
+        latest = response["latest_state"]
+        self.assertFalse(latest["ok"])
+        self.assertIsNone(latest["state"])
+        self.assertIn("重复字段", latest["error"])
+        directory = Path(latest["output_dir"])
+        self.assertTrue(directory.name.endswith("-" + response["run_id"]))
+        self.assertEqual(plan_tools._current_run_state(None, self.entry, "demo"),
+                         dict(ok=True, state=None, output_dir=""))
+        missing = plan_tools._current_run_state(self.entry.parent, self.entry, "demo")
+        self.assertFalse(missing["ok"])
+        self.assertIsNone(missing["state"])
+        self.assertIn("state.json", missing["error"])
 
     def test_failure_and_stale_file(self):
         self.assertTrue(self.execute(self.write)["ok"])

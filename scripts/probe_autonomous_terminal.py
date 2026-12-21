@@ -243,6 +243,9 @@ class Transport(live.AccountTransport):
                 and set(body) <= {"parallel_tool_calls", "model", "stream", "max_completion_tokens", "temperature", "messages", "tools"}
                 and (body["messages"], body["tools"]) == expected, "unapproved terminal payload")
 
+    def reject_unoffered_string(self, request, name, identifier, args):
+        raise live.ProbeError("unoffered encoded reference")
+
     def reject_reference(self, name, identifier, args):
         raise live.ProbeError("unoffered plan reference")
 
@@ -288,7 +291,9 @@ class Transport(live.AccountTransport):
             self.trial.expected_reference = None
             value = args.get("plan_path") if isinstance(args, dict) else None
             if "offer" in metadata and encoded_reference(value):
-                require(metadata["offer"] and identifier.strip(), "unoffered encoded reference")
+                require(identifier.strip(), "unoffered encoded reference")
+                if not metadata["offer"]:
+                    return self.reject_unoffered_string(request, names[0], identifier, args)
                 return self.reject_reference(names[0], identifier, args)
             if isinstance(value, dict):
                 tools = json.loads(request.content)["tools"]

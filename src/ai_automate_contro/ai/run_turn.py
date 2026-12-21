@@ -10,6 +10,7 @@ from threading import Event, Lock
 
 from ai_automate_contro.ai.run_recovery import RunBlocked, RunJournal
 from ai_automate_contro.debug.workspace_io import read_debug_manifest
+from ai_automate_contro.support.evidence_json import unique_fields
 from ai_automate_contro.support.paths import path_from_text
 
 
@@ -73,11 +74,13 @@ class StreamEnd:
         self.parts = {}
         self.attempt = self.finish = None
         self.invalid = False
+        self.has_text = False
 
     def observe(self, attempt, data):
         if self.attempt != attempt:
             self.attempt, self.finish, self.invalid = attempt, None, False
             self.parts.clear()
+            self.has_text = False
         try:
             choices = data["choices"]
             if choices == [] and data.get("usage") is not None:
@@ -86,6 +89,8 @@ class StreamEnd:
             if not attempt or self.finish is not None or choice["index"] != 0:
                 self.invalid = True
             delta = choice["delta"]
+            if delta.get("content") or delta.get("refusal"):
+                self.has_text = True
             if delta.get("function_call"):
                 self.invalid = True
             for call in delta.get("tool_calls") or []:
@@ -99,6 +104,23 @@ class StreamEnd:
             self.finish = choice.get("finish_reason")
         except Exception:
             self.invalid = True
+
+    def single_progress(self, response):
+        """Verify identity only. A length-limited call must never be dispatched."""
+        if self.error or self.invalid or self.has_text or list(self.parts) != [0]:
+            return None
+        message = response.result[-1]
+        calls = [*message.tool_calls, *message.invalid_tool_calls]
+        if message.content or len(calls) != 1:
+            return None
+        try:
+            raw = _raw_call(self.parts[0])
+        except (TypeError, ValueError):
+            return None
+        if (raw["name"] == calls[0]["name"] == "update_work_plan"
+                and raw["id"] == calls[0]["id"] and raw["arguments"].strip()):
+            return raw
+        return None
 
     def verify(self, response):
         if self.error:
@@ -141,13 +163,6 @@ class StreamEnd:
             raise RepairableArguments(raw, errors)
 
 
-def unique_fields(pairs):
-    data = dict(pairs)
-    if len(data) != len(pairs):
-        raise ValueError("JSON 包含重复字段")
-    return data
-
-
 class _NonObjectArguments(ValueError):
     pass
 
@@ -188,9 +203,11 @@ class RunTurn:
         self.finished = False
         self.business_calls = 0
         self.argument_failures = 0
+        self.progress_regenerated = False
         self.pending_plan_check = False
         self.plan_reference = None
         self.plan_offer = None
+        self.shown_plan_refs: set[tuple[str, str]] = set()
         self.next_model_steps = None
         self.successes = []
 

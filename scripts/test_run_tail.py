@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from ai_automate_contro.ai.terminal_tool_registry import call_ai_terminal_tool
+from ai_automate_contro.ai.langgraph_tools import build_langchain_tools
 from ai_automate_contro.debug.run_artifacts import tail_lines, read_jsonl_tail
 from ai_automate_contro.support.logger import RunLogger
 import probe_run_tail as probe
@@ -53,6 +54,39 @@ class RunTail(unittest.TestCase):
         result = call_ai_terminal_tool("read_run_events", self.root,
                                        dict(plan_path=str(self.entry), output_dir=str(events_only)))
         self.assertEqual(result["events"], [{"message": "events only"}])
+
+    def test_run_record_errors(self):
+        args = dict(plan_path=str(self.entry))
+        latest = "read_latest_run_state"
+        analyze = "analyze_latest_run_failure"
+        tools = {tool.name: tool for tool in build_langchain_tools(self.root)}
+        self.assertEqual(call_ai_terminal_tool(latest, self.root, args),
+                         dict(ok=True, output_dir="", state=None))
+        self.logger.log("INFO", "started")
+        self.assertEqual(call_ai_terminal_tool(latest, self.root, args),
+                         dict(ok=True, output_dir=str(self.directory), state=None))
+        clean = '{"status":"failed"}'
+        files = [self.directory / name for name in ("state.json", "result.json")]
+        for path in files:
+            path.write_text(clean, encoding="utf8")
+        for path in files:
+            for tail in ('"status":"passed"', '"nested":{"id":1,"id":2}', '"extra":NaN',
+                         '"extra":1e999', '"extra":"\\ud800"'):
+                path.write_text(clean[:-1] + "," + tail + "}", encoding="utf8")
+                for name in ([latest, analyze] if path == files[0] else [analyze]):
+                    with self.subTest(file=path.name, name=name, tail=tail):
+                        with self.assertRaises(ValueError) as caught:
+                            call_ai_terminal_tool(name, self.root, args)
+                        receipt = json.loads(tools[name].invoke(args))
+                        self.assertEqual(receipt, dict(ok=False, error=str(caught.exception),
+                                                       error_type=type(caught.exception).__name__))
+                if tail == '"status":"passed"':
+                    with self.assertRaisesRegex(ValueError, "重复字段"):
+                        self.call("prepare_failure_debug_workspace")
+                    self.assertFalse((self.entry.parent / "output/debug").exists())
+            path.write_text(clean, encoding="utf8")
+            self.assertEqual(call_ai_terminal_tool(latest, self.root, args)["state"], json.loads(clean))
+            self.assertEqual(self.call(analyze)["status"], "failed")
 
     def test_failure_without_fallback(self):
         error = "查询\u0085数量\u2028错误\u2029甲"
@@ -105,6 +139,62 @@ class RunTail(unittest.TestCase):
         path.write_bytes(b"true\r\nbroken\n")
         self.assertEqual(self.call("read_run_events")["events"], [True, {"raw": "broken"}])
         self.assertEqual(read_jsonl_tail(path, 2), [{"value": True}, {"raw": "broken"}])
+
+    def test_invalid_jsonl_preserves_each_record(self):
+        bad = [
+            '{"message":"value extracted","fields":{"value":"48","value":"49"}}',
+            '{"n":NaN}', '{"n":Infinity}', '{"n":-Infinity}', '{"n":1e999}',
+            '{"name":"\\ud800"}',
+        ]
+        lines = ['{"name":"正常"}', *bad, 'true']
+        path = self.logger.events_path
+        path.write_bytes(("\r\n".join(lines) + "\r\n").encode())
+        expected = [{"name": "正常"}, *({"raw": line} for line in bad)]
+        result = self.call("read_run_events")
+        self.assertEqual(result["events"], [*expected, True])
+        self.assertFalse(result["has_earlier"])
+        json.dumps(result, ensure_ascii=False, allow_nan=False).encode()
+        self.assertEqual(read_jsonl_tail(path, len(lines)), [*expected, {"value": True}])
+
+    def test_recursion_error_is_local_to_record(self):
+        # The nesting depth accepted by the JSON decoder varies across runtimes.
+        path = self.logger.events_path
+        path.write_bytes(b"[]\ntrue\n")
+        with patch("ai_automate_contro.debug.run_artifacts.decode_evidence_json",
+                   side_effect=[RecursionError(), True]):
+            self.assertEqual(read_jsonl_tail(path, 2), [{"raw": "[]"}, {"value": True}])
+
+    def test_duplicate_error_cannot_replace_failure(self):
+        self.logger.log("ERROR", "step 1 failed", step=1, action="extract", error="original")
+        bad = ('{"level":"ERROR","message":"step 2 failed",'
+               '"fields":{"step":2,"action":"click","error":"one","error":"two"}}')
+        with self.logger.events_path.open("ab") as stream:
+            stream.write((bad + "\n").encode())
+        command = '{"command":"stop","command":"resume"}'
+        (self.directory / "commands.jsonl").write_bytes(command.encode())
+        analysis = self.call("analyze_latest_run_failure")
+        self.assertEqual(analysis["error"], "original")
+        self.assertEqual(analysis["failed_step"]["step"], 1)
+        self.assertEqual(analysis["plan_context"]["failed_step"], {"action": "extract"})
+        self.assertEqual(analysis["commands"], [{"raw": command}])
+        self.assertEqual(analysis["events_tail"][-1], {"raw": bad})
+        self.assertEqual(analysis["recent_errors"], analysis["events_tail"][:1])
+
+    def test_raw_event_in_next_request(self):
+        bad = '{"message":"value extracted","fields":{"value":"甲","value":"乙"}}'
+        self.logger.events_path.write_bytes(('true\n' + bad).encode())
+        trial = probe.diagnosis.Diagnosis(self.root / "raw", self.entry, self.directory)
+        args = dict(plan_path=str(self.entry), output_dir=str(self.directory), lines=1)
+        model = probe.loop.ae.OfflineModel()
+        actions = iter([("select_tool_groups", dict(groups=["evidence"])), (trial.reader, args), "done"])
+        model.reply = lambda body: next(actions)
+        with patch.object(probe.diagnosis.base.httpx.Client, "send", lambda c, r, **kw: model.send(r, **kw)):
+            self.assertTrue(probe.diagnosis.run(trial, "temporary-test-key", False))
+        receipt = model.requests[2]["messages"][-1]
+        self.assertEqual(receipt["tool_call_id"], "call_2")
+        result = json.loads(receipt["content"])
+        self.assertTrue(result["has_earlier"])
+        self.assertEqual(result["events"], [{"raw": bad}])
 
     def test_stop_at_boundary(self):
         class Reader(BytesIO):

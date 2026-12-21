@@ -322,6 +322,7 @@ def validate_type_specific_required_fields(
         "title",
         "table",
         "frames",
+        "paged_table",
         "count",
     }:
         _validate_frame_fields(step, location, issues)

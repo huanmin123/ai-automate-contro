@@ -61,7 +61,7 @@
 - `element`: `actions/browser/interaction/element.md`
 - `input`: `actions/browser/interaction/input.md`，浏览器页面级键盘、鼠标、触控和滚动
 - `wait`: `actions/browser/navigation/wait.md`
-- `extract`: `actions/browser/data/extract.md`
+- `extract`: [页面数据提取](actions/browser/data/extract.md)，含按表头定位和分页导出
 - `desktop_window`: `actions/desktop/desktop_window.md`
 - `desktop app profile`: `actions/desktop/app_profile.md`
 - `desktop_element`: `actions/desktop/desktop_element.md`，控件定位、读取、写值、选择、表格、树、菜单、滚动容器
@@ -86,6 +86,7 @@
 - 同一能力跨平台仍使用同一 action；平台差异写到 `platform_overrides`、app profile 或底层别名，不新增 `mac_*`、`windows_*` 这类重复 action。
 - 生命周期独立的能力保留独立 action，例如 `open_browser`、`open_desktop`、`run_sub_plan`、`trigger`、`foreach`、`retry`、`http`、`sql`、`mongo`、`redis`、`command`。
 - 浏览器页面级键盘、鼠标、触控和滚动统一使用 `input` action。`swipe` 按实际起点命中目标，单次调用只发起一轮手势。
+- [下载](actions/browser/utility/event.md)默认拒绝空文件。提交前可用 [detect_challenge](actions/browser/data/detect_challenge.md) 检查登录失效，设 `on_match=fail` 可在命中时让步骤失败。
 - 浏览器中由某个 step 触发的一次性下载、文件选择器、popup、请求和响应等待，统一使用 `event` action 的不同 `type`，不要再优先新增或使用多个 `wait_for_*` action。
 - 专项 AI 统一使用 `ai` action，通过 `type` 区分抽取、分类、转换和摘要。
 - 变量使用 `{{变量名}}` 引用；业务变量放在 `plan.json.variables`，运行配置放在 `config.json`。

@@ -146,7 +146,11 @@ class PromptLayers(unittest.TestCase):
             self.assertIn("result.plan_path", tool["description"])
             self.assertIn("has_earlier=false", tool["description"])
         system = request["messages"][0]["content"]
-        for field in ("read_run_events", "value extracted", "fields.output_as", "fields.value"):
+        preview, _ = self.agent.summary_middleware.request_inputs(self.agent._context_state())
+        self.assertEqual(system, preview.content)
+        for field in ("按用户指定顺序", "每次只发一个工具调用", "收到回执后", "未变", "复用",
+                      "read_run_events", "value extracted", "fields.output_as", "fields.value",
+                      "read_output_artifact 完整直读", "无法核实"):
             self.assertIn(field, system)
 
     def test_artifact_guidance_after_group_selection(self):

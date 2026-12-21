@@ -4,7 +4,7 @@
 
 检测页面是否进入验证状态，例如验证码、真人验证、多因素认证提示或其他登录阻断页面。
 
-这个组件只负责识别状态并通过 `output.as` 发布结果，不负责绕过真实网站的人机验证。
+组件按页面当前状态判断，结果包含 `matched`、`labels` 和 `matches`。它不会自动登录或绕过验证。
 
 ## 必填字段
 
@@ -16,13 +16,24 @@
 ## 可选字段
 
 - `page`: 指定页面名
+- `on_match` 默认为 `report`。设为 `fail` 时，任一规则命中会先发布并记录结果，再让步骤失败。建议在页面稳定后、提交或下载前检查。放在重试范围外，避免重放前面的操作。若外层捕获异常，须明确处理失败。
 
 ## 规则类型
 
-- `selector_visible`: 元素存在并可见
+- `selector_visible` 为默认类型，任一匹配元素可见即命中。可用整数 `index` 指定其中一个，0 表示首项，-1 表示末项。
 - `selector_exists`: 元素存在
 - `text_contains`: 指定元素文本包含目标文本
 - `url_contains`: 当前 URL 包含目标文本
+
+## 登录失效时停止
+
+将示例中的登录路径换成站点实际使用的路径。
+
+```json
+{"action":"detect_challenge","browser":"demo","on_match":"fail",
+ "rules":[{"type":"url_contains","value":"/login","label":"login_required"}],
+ "output":{"as":"login_check"}}
+```
 
 ## 示例
 

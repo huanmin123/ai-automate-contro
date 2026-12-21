@@ -6,28 +6,11 @@ from typing import Any
 
 from playwright.sync_api import Page
 
-
-# Keep Playwright's table order for :nth-match, including skipped tables.
-_SNAPSHOT = """tables => tables.flatMap((table, index) => {
-    if (!(table instanceof HTMLTableElement) || table.getRootNode() !== document ||
-        table.parentElement?.closest('table')) return [];
-    const heads = table.querySelectorAll(':scope > thead > tr');
-    const rows = [...table.querySelectorAll(':scope > tbody > tr')];
-    const cells = row => [...row.cells].map(cell => cell.innerText);
-    const validRow = (row, tag) => [...row.cells].every(cell =>
-        cell.tagName === tag && cell.colSpan === 1 && cell.rowSpan === 1);
-    const valid = !table.querySelector('table, tfoot') &&
-        table.querySelectorAll(':scope > thead').length === 1 &&
-        heads.length === 1 && validRow(heads[0], 'TH') &&
-        rows.length > 0 && rows.every(row => validRow(row, 'TD')) &&
-        table.rows.length === rows.length + 1;
-    return [{id: table.id, position: index + 1, headers: [...heads].flatMap(cells),
-             rows: valid ? rows.map(cells) : []}];
-})"""
+from ai_automate_contro.engine.table_snapshot import TABLE_SNAPSHOT
 
 
 def scan_tables(page: Page) -> list[dict[str, Any]]:
-    snapshots = page.locator("table").evaluate_all(_SNAPSHOT)
+    snapshots = page.locator("table").evaluate_all(TABLE_SNAPSHOT)
     keys = [tuple(text.strip() for text in item["headers"]) for item in snapshots]
     # A malformed body must still make another table with the same headers ambiguous.
     counts = Counter(keys)

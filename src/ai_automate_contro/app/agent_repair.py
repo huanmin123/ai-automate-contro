@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from html.parser import HTMLParser
 import json
 from pathlib import Path
+import re
 
 from ai_automate_contro.agent import _run_plan
 from ai_automate_contro.debug.fill_binding import _check_path, _file_digest, _tree_digest
@@ -134,6 +136,74 @@ def inspect_failure(failures: dict, root: Path, args: dict) -> dict:
     return reply
 
 
+def _check_desktop_target(diagnosis: dict, hint: str) -> None:
+    from ai_automate_contro.ai.debug_selector_fix import _tokenize_selector_text
+
+    raw = _read(Path(diagnosis["desktop_state"]))
+    target = diagnosis["target"]
+    evidence = (raw.get("diagnostics") or {}).get(target) or raw.get(f"{target}_diagnostics")
+    matches = evidence.get("near_matches") if isinstance(evidence, dict) else None
+    if not isinstance(matches, list) or len(matches) != 1 or not isinstance(matches[0], dict):
+        raise ValueError("桌面现场无法确定唯一相近目标。")
+    item = matches[0].get(target)
+    if not isinstance(item, dict):
+        raise ValueError("缺少桌面目标属性。")
+    keys = ("title", "process_name", "class_name") if target == "window" else (
+        "name", "automation_id", "text", "class_name", "identifier", "title",
+    )
+    labels = " ".join(item[k] for k in keys if isinstance(item.get(k), str))
+    if not _tokenize_selector_text(hint).intersection(_tokenize_selector_text(labels)):
+        raise ValueError("user_hint 与桌面目标不匹配。")
+
+
+def _check_wait_target(analysis: dict, entry: Path, hint: str) -> None:
+    from ai_automate_contro.ai.debug_selector_fix import build_debug_fix_proposals, _tokenize_selector_text
+    from ai_automate_contro.debug.failure_diagnosis import candidate_evidence
+
+    scene = candidate_evidence(analysis)
+    proposals = build_debug_fix_proposals(scene, entry, user_hint=hint)
+    if not proposals:
+        raise ValueError("缺少可替换的定位候选。")
+    selected = proposals[0]
+    tokens = _tokenize_selector_text(hint)
+
+    def matches_hint(element: dict) -> bool:
+        fields = ("id", "name", "aria-label", "placeholder", "autocomplete", "value")
+        labels = [element["text"], *(element["attrs"].get(k, "") for k in fields)]
+        return bool(tokens) and tokens.issubset(_tokenize_selector_text(" ".join(labels)))
+
+    matching = [element for page in scene["dom_summaries"] for element in page["elements"]
+                if matches_hint(element)]
+    if not matches_hint(selected["evidence"]):
+        raise ValueError("user_hint 与候选目标的文本和属性不匹配。")
+    if len(matching) != 1:
+        raise ValueError("user_hint 未唯一指向失败页面中的目标。")
+
+    # Ranking deduplicates selectors. Count all tags, including elements whose
+    # preferred selector is different and tags omitted from the DOM summary.
+    selector = selected["to"]
+    if re.fullmatch(r"#[a-zA-Z_][a-zA-Z0-9_-]*", selector):
+        tag, key, value = None, "id", selector[1:]
+    else:
+        match = re.fullmatch(r"([a-z]+)\[(name|autocomplete|placeholder|aria-label)='([^'\\\r\n]+)'\]", selector)
+        if not match:
+            raise ValueError("无法核实候选定位器的唯一性。")
+        tag, key, value = match.groups()
+
+    class TargetCounter(HTMLParser):
+        count = 0
+
+        def handle_starttag(self, name, attributes):
+            if (tag is None or tag == name) and dict(attributes).get(key) == value:
+                self.count += 1
+
+    counter = TargetCounter()
+    counter.feed(Path(analysis["diagnosis"]["html"]).read_text(encoding="utf-8"))
+    counter.close()
+    if counter.count != 1:
+        raise ValueError("候选定位器未唯一命中失败页面。")
+
+
 def _repair(root: Path, bound: Failure, analysis: dict, hint: str, reply: dict) -> None:
     from ai_automate_contro.ai import debug_tools, debug_workspace_tools
 
@@ -144,6 +214,10 @@ def _repair(root: Path, bound: Failure, analysis: dict, hint: str, reply: dict) 
         bound.verify()
         return analysis
 
+    if "desktop_state" in analysis["diagnosis"]:
+        _check_desktop_target(analysis["diagnosis"], hint)
+    elif analysis["failed_step"]["action"] == "wait":
+        _check_wait_target(analysis, bound.entry, hint)
     debug = bound.run.parent / "debug"
     if debug.exists() or debug.is_symlink():
         _check_path(debug, directory=True)

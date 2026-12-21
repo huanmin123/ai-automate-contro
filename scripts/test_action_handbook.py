@@ -51,6 +51,21 @@ class Handbook(TestCase):
         self.assertIn("回执的 `text/daily/note.txt`", text)
         self.assertIn("output/text/json/note.txt", text)
 
+    def test_wait_and_actionability_on_first_page(self):
+        result = call_ai_terminal_tool(NAME, Path(__file__).resolve().parents[1], dict(
+            automation_type="browser", actions=["wait", "element"]))
+        self.assertTrue(result["ok"])
+        wait, element = ("\n".join(page["lines"]) for page in result["pages"])
+        for state in ("attached", "detached", "visible", "hidden"):
+            self.assertIn(f"`{state}`", wait)
+        self.assertIn("`selector` 默认等到 `visible`", wait)
+        self.assertIn("`element_state` 必须显式传 `state`", wait)
+        for page in (wait, element):
+            for term in ("enabled", "editable", "自动等待", "前置操作", "业务结果"):
+                self.assertIn(term, page)
+        self.assertIn("只读", element)
+        self.assertIn("先监听", element)
+
     def test_browser_session_guidance_and_continuation(self):
         root = Path(__file__).resolve().parents[1]
         result = call_ai_terminal_tool(NAME, root, dict(

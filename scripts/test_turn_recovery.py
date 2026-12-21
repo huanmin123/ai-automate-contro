@@ -324,6 +324,14 @@ class TurnRecovery(unittest.TestCase):
         self.assertEqual(len([m for m in self.sent[-1]["messages"][-2:] if m["role"] == "tool"]), 2)
         self.assertFalse(RunJournal(self.root).pending())
 
+    def test_progress_length_after_execution_keeps_unknown(self):
+        self.truncate = lambda frames: frames[1]["choices"][0].update(finish_reason="length")
+        self.replies.extend([REVIEW_AND_RUN, "must not send"])
+        with self.assertRaisesRegex(ValueError, "ai recovery"):
+            self.agent.ask_once(guard.TASK)
+        self.assertEqual(self.replies, ["must not send"])
+        self.unknown()
+
     def test_truncated_answer(self):
         self.truncate = True
         self.replies.append("unfinished")

@@ -1,6 +1,6 @@
 # 外部 Agent 调用浏览器与桌面自动化执行器
 
-**本机 CLI、MCP 与 Python SDK 共用契约 v1。** 让具备本机命令执行能力的 Agent 一次调用一个已验证的 Plan。首期只增加本地机器入口，沿用浏览器、桌面执行器与现有证据格式。Codex 已完成一次本地工具调用验证，Zcode 和长期收益待测。下文记录了一次真实 API 小样本对比。
+**本机 CLI、MCP 与 Python SDK 共用契约 v1。** 让具备本机命令执行能力的 Agent 一次调用一个已验证的 Plan。首期只增加本地机器入口，沿用浏览器、桌面执行器与现有证据格式。ZCode 已跑通[单页复用试验](#真实宿主单页试验)。Codex 曾完成本地工具调用验证，本轮独立 CLI 会话因命令审批失败未交付。长期收益待测。
 
 ## 什么时候值得用
 
@@ -54,7 +54,7 @@
   python .\cplan.py agent-run --file .\plans\minimal-browser-plan\plan.json
 ```
 
-- version 固定为 1。request_id 由宿主按调用生成，限定 1 至 64 个 ASCII 字母、数字、下划线或连字符。variables 必填，可为 {}。未知字段、重复键、非法 JSON、未知变量或类型不符均在启动前拒绝。首期仅覆盖主计划已声明的字符串、布尔和有限数值，按 JSON 类型匹配，禁止覆盖运行时内置变量。原文件保持不变。
+- version 固定为 1。request_id 由宿主按调用生成，限定 1 至 64 个 ASCII 字母、数字、下划线或连字符。variables 必填，可为 {}。未知字段、重复键、非法 JSON、未知变量或类型不符均在启动前拒绝。首期仅覆盖主计划已声明的字符串、布尔和有限数值，按 JSON 类型匹配，禁止覆盖运行时内置变量。外部传入的字符串值含 {{ 时拒绝，避免被递归解释为模板。计划文件内的模板和普通运行入口不变。原文件保持不变。
 - 将运行报告目录 output_dir 固定到当前包 output/agent-<request_id>/，使用独占建目录预留，已存在就拒绝，不能复用旧结果。该约束仅防同包同目录重复启动，删除目录或换 ID 后无法防止重复业务操作。原 cplan run 的目录规则不变。该目录不隔离包级业务文件。
 - stdout 仅输出一行 UTF-8 JSON，诊断走 stderr，禁止校验文本、进度或子进程输出混入协议。宿主默认只读取回执，保留本地原文，按需查阅诊断。所有可处理错误沿用同一结构，无法解析请求时 request_id 为 null，未创建目录时 output_dir 为 null，error 保留原始错误文本或为 null。
 
@@ -125,30 +125,44 @@
 | --- | --- |
 | browser_open | 打开绑定页面，不接受新 URL。一个连接只打开一次 |
 | browser_observe | offset 默认 0，limit 默认 20、最多 40。返回可见主文档控件、标题和内容的短文本及 ref，不返回输入值。重新观察替换旧引用 |
-| browser_interact | op 为 click、fill、select、check 或 uncheck，ref 来自当前观察，fill 和 select 需要字符串 value |
+| browser_interact | op 为 click、fill、select、check 或 uncheck，ref 来自当前观察，fill 和 select 需要字符串 value，可选 variable 绑定输入 |
 | browser_batch | actions 为 1 至 20 个上述交互对象。先整体预检，再逐项验证原节点身份和页面边界。交互结束后引用失效 |
+| browser_fill_form | fields 为 1 至 20 项，每项必填 label、字符串 value，可选 variable。按标签精确匹配最新观察过的唯一控件，填写或选择后逐项回读。不会点击提交，仍须单独验证 |
 | browser_extract | 按 ref 提取 kind 为 text 或 value 的内容。原文记录在本地，回执按需截断并标记 |
-| browser_verify | 按 ref、kind 和 expected 断言全等。text 对实际文本去首尾空白，value 不裁剪 |
+| browser_verify | 按 ref、kind 和 expected 断言全等。text 对实际文本去首尾空白，value 不裁剪。可选 expected_variable 显式关联已录制输入 |
 | browser_save_plan | 仅在最后一次执行的动作是成功断言时保存。独占创建 plan.json 为提交点，取消后需核实文件。保存不执行 |
 | browser_close | 释放页面和浏览器，结束会话 |
+
+browser_fill_form 仅接受全页唯一、仍是最近一次观察节点的可见可写文本类输入框、文本域或原生单选下拉框。按 Playwright 的 label 全等规则定位，整批预检标签、节点、重复目标、变量及 option.value，拒绝多选、禁用或只读、密码、文件和选项歧义。写入前后核实目标，批末逐项按原值全等断言，记录为标准 label + exact 的 element 和 assert.value 步骤，断言与输入共用同一个变量或固定值。completed 只计已返回的填写和选择动作。发生变化时可能已部分生效，失败后不能保存，不自动重试。核验范围截至该项批末回读，不保证页面后续不变。页面自身可能在输入时发出请求。
+
+录制参数由宿主明确指定。单步和批量中的 fill、select 可提供 variable，使用 ASCII 字母或下划线开头、后续仅 ASCII 字母数字或下划线的名称。禁用运行时内置名、last 和 extracted_ 前缀。同名同值可复用，同名异值在本次动作前拒绝，整批先检查。保存时原值成为主计划 variables 的字符串默认值，对应 value 写成标准 {{变量名}}。browser_verify 的 expected_variable 须已声明且默认值与 expected 原文全等，才将 expected 绑定到相同变量。不自动推断关联，不改变断言条件。未绑定的字段保持固定。保存前仍需在本次页面通过断言，换参后的结果须在复用时单独核实。
 
 禁止模型传入任意 selector、脚本、路径和 action，拒绝模板占位、密码和文件控件。交互使用观察时的节点，不能仅凭相同选择器接受替换后的节点。新交互、提取或验证撤销旧断言。执行中失败或取消后不再允许保存，按本次记录核实部分执行。输出证据保留在新包 output/，保存的标准 browser Plan 包含已成功执行的打开、导航、交互、提取和断言步骤，不含观察和失败步骤。输入和断言值按原文保存，宿主复核后才可加入能力库。跨运行 DOM 身份不能保留，复用前应核对定位器和副作用。
 
 ### 固定能力库
 
-`cplan mcp-library --file <plan.json> [--file <plan.json> ...]` 仅加载宿主明确列出的已审查包，按解析后的路径去重并依次编号 p1、p2 等。plan_search 按 query 对名称和标签检索，返回 ID、名称、标签、执行线及变量名。同名仍需按 ID 选择，禁止按搜索结果自动运行。plan_run 需要 plan_id 和 variables，未知 ID 不执行，按 v1 子进程预检和运行。ID 仅在本次服务中有效。宿主须保持包和依赖不变，变化后重新审查并重启。不同实例及不同入口间的互斥由宿主协调。
+`cplan mcp-library --file <plan.json> [--file <plan.json> ...]` 仅加载宿主明确列出的已审查包，按解析后的路径去重并依次编号 p1、p2 等。plan_search 按 query 对名称和标签检索，返回 ID、名称、标签、执行线及变量名。同名仍需按 ID 选择，禁止按搜索结果自动运行。plan_preflight 和 plan_run 都需要 plan_id 和 variables。plan_preflight 复用 agent-run 静态检查，成功返回 status=passed 和可覆盖声明的 variable_types（变量名到 string、boolean 或 number），不返回变量默认值。拒绝时返回 status=rejected 和 error。不执行动作、不创建运行目录、不绑定失败、不预留编号，也不保证运行时页面、权限和文件可用。plan_run 仍在启动时重新预检，未知 ID 不执行，按 v1 子进程预检和运行。ID 仅在本次服务中有效。宿主须保持包和依赖不变，变化后重新审查并重启。不同实例及不同入口间的互斥由宿主协调。
 
 ### 本地验证记录
 
 本地 Agent 通过 MCP Python 客户端连接临时库存查询页。从观察结果选取 SKU、地区和按钮，一批执行填写 X42、选择 South（B）和查询，再分页观察结果、提取并断言 X42 B 17。核对生成的 7 个步骤后，在新服务中绑定该包，搜索 stock，显式运行 p1。工具回执和本次 result.json 均为 passed。未调用外部模型或真实站点，未测 Token 降幅。参见[操作示例](../develop/运行说明.md#在同一浏览器中操作并保存-plan)。
 
+## 独立任务的批次恢复
+
+mcp-library 可把同一可信包的独立任务分批执行。每次只执行一项，断点位于两次完整运行之间，不恢复浏览器窗口或单个步骤。仅适用于不改写包内 output 以外内容的计划，持久 profiles/browser 不适用。宿主须保持外部依赖不变，逐项核实业务效果及可能被下次覆盖的共享文件。
+
+- plan_batch_next 需要 request_id、plan_id、batch_id、从 0 开始的 index 和完整有序 items。每项包含稳定的 item_id 和 variables，数量 1 至 100。batch_id 与 item_id 采用 request_id 的字符规则，区分大小写。首项从 0 开始，先对所有项预检，再记录项目根、入口、有效配置、包内容及有序输入的指纹。包内容按调试副本规则排除 output 和缓存。每次续跑重新核对。索引不符、参数或包变化时拒绝。
+- 同一包下按 item_id 跨批次独占预留。预留后只启动一次 v1 子运行，使用稳定派生的 run_request_id，不登记到 plan_diagnose 或 plan_repair。保留 output 下批次记录和子运行目录，只有成功回执与该次 state.json、result.json 等证据一致才推进。失败、状态未知或预留后未能确认成功时停止，不自动再次执行该项。进程丢失时也不猜测业务是否成功。
+- plan_batch_status 仅需 request_id、当前服务重新检索的 plan_id 和 batch_id，只读查询。不存在则 rejected。可续或完整时 status 为 passed，completed 为已核实的成功项数，next_index 为下一项或完成时的 null。无法继续时不返回可执行索引，核对 error 和可用的 run_request_id。外层 request_id 只标识调用。
+- 防重仅覆盖保留完整记录的本包批次入口，不覆盖换业务 ID、其他运行入口、外部篡改或删除记录。不同业务项并发及外部副作用由宿主协调。不要通过删除证据、改编号绕过阻断。批次状态只证明执行进度，不证明业务交付。
+
 ## 能力匹配与失败修复
 
 第五阶段沿用 mcp-library 的显式绑定与串行调用。plan_search 和 plan_run 的参数、执行权限与回执不变。下列工具也要提供新的 request_id，不读取未绑定的包，不调用模型。
 
-- plan_match 接收 query。在本地按名称、标签、词组和中文片段排序，返回带理由的 matches。第一名唯一且参数没有问题时才给出 selected_id，零命中、同分、参数有歧义均返回 null。变量名须显式出现，支持 key=value、键:值、键为值，含空格的字符串加引号。按主计划变量声明匹配字符串、布尔和有限数值，不展开模板，不猜相对日期或未声明的别名。重复、未知、类型不符等问题列入 issues，问题值不进入 variables，未指定项不返回默认值。宿主仍要检查真实意图、权限、默认值与副作用，决定是否显式调用 plan_run。
+- plan_match 接收 query。在本地按名称、标签、词组和中文片段排序，返回带理由的 matches。第一名唯一且参数没有问题时才给出 selected_id，零命中、同分、参数有歧义均返回 null。变量名须显式出现，支持 key=value、键:值、键为值。显式等号和冒号优先。查询起始处完整匹配名称或标签时保留名称中的“为”，如“用户行为分析”。若短任务名后已有独立赋值，按短名和赋值处理，避免长名称吞掉参数。含空格的字符串加引号。按主计划变量声明匹配字符串、布尔和有限数值，不展开模板，不猜相对日期或未声明的别名。重复、未知、类型不符等问题列入 issues，问题值不进入 variables，未指定项不返回默认值。宿主仍要检查真实意图、权限、默认值与副作用，决定是否显式调用 plan_run。
 - plan_diagnose 接收 plan_id 和 run_request_id。只认本次服务中对应 plan_run 返回的 failed，拒绝其他计划、未知或已停止的运行。核对当时的原计划与该次运行目录、文件和现场引用，变化或越界即停止。返回失败步骤、原始错误、诊断和下一步，不按目录时间推断。进程退出后不恢复绑定。
-- plan_repair 另需 user_hint 指明原目标。仅在定位失败有可靠证据时使用已有调试工作区和修复门禁。空提示、歧义、证据不足、业务断言不符或重复尝试均不放行。只在 output/debug/ 中生成候选副本，静态校验通过且补丁非空才返回成功。保留失败原因和已有产物。不得通过降低断言标准、自动重跑或修改原件来消除错误。宿主应复核候选、在授权范围内验证，再按既有审批流程处理原件。
+- plan_repair 另需 user_hint 指明原目标。仅在定位失败有可靠证据时使用已有调试工作区和修复门禁。空提示、歧义、证据不足、业务断言不符或重复尝试均不放行。浏览器 wait 候选须在完整现场 HTML 中唯一命中，提示中的有效词须全部匹配目标文本或属性，且只能指向一个现场候选。桌面须有唯一相近目标且提示与其属性有关。填写沿用原有关联标签校验。只在 output/debug/ 中生成候选副本，静态校验通过且补丁非空才返回成功。保留失败原因和已有产物。不得通过降低断言标准、自动重跑或修改原件来消除错误。宿主应复核候选、在授权范围内验证，再按既有审批流程处理原件。
 
 匹配先剔除参数，再逐字段累加。名称或标签精确匹配分别计 100 或 80 分，包含匹配计 50 或 40 分，否则按共同英文单词、数字和中文相邻双字片段每项计 5 分，每字段上限 30 分。分数只用于排序。建议用空格分开任务描述和各项赋值。
 
@@ -166,6 +180,47 @@
 | 5 匹配与修复 | 匹配与执行分开，绑定具体失败，验证补丁仅修改副本且不重跑。见[测试说明](../develop/测试与验证说明.md) |
 
 若机器通道无法可靠隔离输出、确认点被跳过或运行结果无法归属，停止接入。回退到原 cplan 或 aic 前先核实在途操作，保留原运行目录。首期保留原有命令和 Plan schema。
+
+## 真实宿主单页试验
+
+沿用两行表格，按宿主分开比较逐步命令 A（检查、提取、写入）、单命令脚本 B 和单命令 SDK Plan C。每组独立会话，180 秒上限，仅使用合成任务和本地页面。逐次记录宿主回执和实际工具调用，核对本次独立目录、有序行及 C 的写入记录。命令合并不计作三次调用。权限拒绝、额外操作、超时或归属不明停止该次试验，不提权重试。用量缺失标未测。此轮只检验复用链路，不能推断长期收益。
+
+### 2026-12-21 本机结果
+
+**ZCode 的 Plan 比逐步调用少 50.3% 总 Token，与脚本只差 30 Token。** 三次请求的工具粒度由提示指定。A 为三次独立 Bash 调用，首次用 Playwright 检查表头，第二次重新打开页面提取，第三次写入。B 一次打开并导出。C 从已审查夹具生成独立包，SDK 调用 agent-run。三者都按顺序核对 Alice/Admin、Bob/Tester，无人工介入。A 比其他组多一次启动浏览器，不能把全部耗时差归于模型。
+
+| ZCode 4.2.1，CLI 0.18.4 | 模型请求 / 工具调用 | 输入 | 其中缓存命中 | 输出 | 总计 | 总计减缓存命中 | 秒 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A 逐步 | 4 / 3 | 96,398 | 71,680 | 320 | 96,718 | 25,038 | 16.991 |
+| B 脚本 | 2 / 1 | 47,902 | 23,808 | 178 | 48,080 | 24,272 | 13.042 |
+| C Plan | 2 / 1 | 47,916 | 23,808 | 194 | 48,110 | 24,302 | 14.235 |
+
+请求模型 deepseek-v4.1-flash，返回 deepseek-flash。按 provider 用量，输入已含缓存，输出已含推理。扣除缓存命中后 C 比 A 少 736 Token（2.9%）。这只是算术差额，缓存价格和账单未核实。每组只有一个成功样本，按 A、B、C 顺序运行，缓存未清空。单页复用不能回答自主合并命令、多页任务或首次建包是否划算。另有两次 ZCode 启动在提交任务前失败，分别缺 provider 配置路径和错误搭配 --no-browser-state，未返回用量，未计入上表。
+
+**Codex CLI 0.177.4 三次均未完成交付。** 非交互模式下每组尝试一次 shell 调用，均返回 `Rejected("approval request failed")`，没有执行测试命令。进程退出码虽为 0，最终回答均为 FAILED。未改审批策略。模型 ID 未见于 JSONL，无人工介入。下表仅用于核算失败消耗，不能计算每次成功交付用量或节省率。B 经历连接超时及宿主内部重连，C、A 使用本机已有系统代理，耗时不可直接比较。
+
+| 组别（执行顺序） | 输入 | 其中缓存命中 | 输出 | 总计 | 秒 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| B | 38,432 | 19,158 | 71 | 38,503 | 131.098 |
+| C | 38,425 | 19,158 | 64 | 38,489 | 18.326 |
+| A | 38,561 | 19,207 | 102 | 38,663 | 25.455 |
+
+### 复核和复现
+
+[实验脚本](../../scripts/bench_agent_host.py) 默认只在本地执行。真实宿主模式会向宿主模型发送合成任务及脚本路径，可能加载宿主上下文和消耗额度。Codex 使用 workspace-write、独立短会话和 --ignore-user-config。ZCode 使用 guarded 并禁用部分无关工具。命令限制依靠提示和事后核查，不提供系统级隔离。超时仅终止宿主进程，先核查子进程和现场。
+
+```powershell
+python scripts/test_bench_agent_host.py -v
+python scripts/bench_agent_host.py trial C
+# 在已有授权和可用宿主环境下任选一组，把 C 替换为 A 或 B
+python scripts/bench_agent_host.py trial C --host codex --executable (Get-Command codex.exe).Source
+$env:ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = 'E:/zcode/resources/config/provider/zcode-builtin.json'
+python scripts/bench_agent_host.py trial C --host zcode --zcode E:/zcode/resources/glm/zcode.cjs
+```
+
+按本机实际安装路径选择同版本程序，尤其注意 PATH 中 codex.exe 可能与 codex.ps1 指向不同版本。本地证据位于 test-plans/basic/extract-table/output/host-加下列后缀。按 A、B、C 顺序，ZCode 为 0463d521334a、bc9485d21203、fd7ca3c75664，Codex 为 9de8daa85e88、fa6884a292f6、21599e39e539。检查 invocation.json、stdout.log、stderr.log 和 check.json，C 另核对 receipt.json、fixture/output/agent-host/ 下的 result.json 和 write_receipts.json。
+
+本轮逐次核实了 ZCode 同会话 model-io 轨迹，A 依次为 inspect、extract、write，B 为 script，C 为 plan。复查时 A、B 原始轨迹已不在宿主目录，仍可核实 stdout 用量及分步产物。后补的 `python scripts/bench_agent_host.py audit <运行目录>` 读取当前可用轨迹，缺失时 trace_ok 为 null，无法重新判定通过。C 已保留 audit.json。新试验在正常退出时立即保存核验摘要。使用[定向测试](../../scripts/test_bench_agent_host.py)检查旧文件、写入证据缺失、顺序错误、命令合并和缓存重复计算。
 
 ## 如何验证 Token 收益
 

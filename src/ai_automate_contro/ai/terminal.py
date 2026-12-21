@@ -93,6 +93,18 @@ SLASH_COMMANDS: dict[str, dict[str, str]] = {
 IMAGE_PLACEHOLDER_RE = re.compile(r"\[(?:图片|Image) #(\d+)\]")
 
 
+def _has_call_id(request, identifier):
+    for messages in (request.state["messages"], request.messages):
+        for message in messages:
+            if isinstance(message, ToolMessage) and message.tool_call_id == identifier:
+                return True
+            if isinstance(message, AIMessage) and any(
+                call["id"] == identifier for call in (*message.tool_calls, *message.invalid_tool_calls)
+            ):
+                return True
+    return False
+
+
 class AITerminal(
     AITerminalApprovalMixin,
     AITerminalCommandsMixin,
@@ -216,11 +228,13 @@ class AITerminal(
                 system, tools = acceptance.inputs(request.tools)
                 request = request.override(system_message=system, tools=tools)
             else:
+                base_system = request.system_message
                 tools, offered = plan_reference.offer(self, model_tools_for_state(request.tools, request.state))
                 request = request.override(
                     system_message=plan_reference.guide(request.system_message, offered),
                     tools=tools, messages=history_view(request.messages, tools),
                 )
+            regenerating = None
             if acceptance is None and turn is not None and turn.pending_plan_check:
                 self._check_plan_feedback(turn, request.state["messages"])
             while True:
@@ -238,10 +252,29 @@ class AITerminal(
                     if turn is not None:
                         turn.final_stop = stream.finish == "stop"
                     return response
+                if (stream.finish == "length" and turn is not None and not turn.started
+                        and not turn.progress_regenerated and not getattr(self, "_resume_turn_id", None)):
+                    progress = stream.single_progress(response)
+                    allowed = [tool for tool in request.tools if tool.name == "update_work_plan"]
+                    if progress and len(allowed) == 1:
+                        turn.progress_regenerated = True
+                        self._record_correction(
+                            turn, "模型响应不完整。update_work_plan 因 length 截断，未执行。",
+                            raw_calls=[progress],
+                        )
+                        regenerating = progress["id"]
+                        offered = None
+                        instruction = (
+                            "上次 update_work_plan 因输出上限截断，未执行。仅用新调用 ID 单独提交一次"
+                            "完整、简短的 update_work_plan，保留已核实的进度。不要续写旧参数或重复操作。"
+                        )
+                        request = request.override(tools=allowed, system_message=base_system.model_copy(
+                            update={"content": base_system.content + "\n\n" + instruction}))
+                        continue
                 try:
                     stream.verify(response)
                 except RepairableArguments as exc:
-                    if turn is None:
+                    if turn is None or regenerating is not None:
                         raise
                     self._record_correction(turn, str(exc), raw_calls=exc.calls)
                     feedback = rejected_batch(exc.calls, exc.errors, raw=True)
@@ -249,9 +282,16 @@ class AITerminal(
                     continue
                 if turn is None:
                     return response
+                if regenerating is not None:
+                    progress = stream.single_progress(response)
+                    if not progress or progress["id"] == regenerating or _has_call_id(request, progress["id"]):
+                        raise ValueError("工作计划重生成失败。必须用新 ID 单独调用 update_work_plan，未执行。")
                 turn.final_stop = stream.finish == "stop"
                 calls = response.result[-1].tool_calls
                 turn.plan_offer = offered
+                if offered:
+                    reference, visible = offered
+                    turn.shown_plan_refs.update((name, reference.token) for name in visible)
                 remaining = request.state.get("remaining_steps")
                 turn.next_model_steps = remaining - 4 if remaining is not None else None
                 expanded = []
@@ -267,6 +307,8 @@ class AITerminal(
                     if not turn.pending_plan_check:
                         turn.argument_failures = 0
                     return self._guard_work_plan(response, request.state, turn)
+                if regenerating is not None:
+                    raise ValueError("工作计划重生成参数无效，未执行。" + "\n".join(errors.values()))
                 self._record_correction(turn, "\n".join(errors.values()))
                 feedback = rejected_batch(calls, errors)
                 # HITL looks at the last assistant message even for calls that

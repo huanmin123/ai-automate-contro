@@ -32,6 +32,10 @@ def action_extract(executor: Any, step: dict[str, Any]) -> str | None:
     elif extract_type == "all_values":
         locator = executor._locator_for_selector(step, step["selector"], index_field="all_values_index")
         value = [locator.nth(index).input_value() for index in range(locator.count())]
+    elif extract_type == "paged_table":
+        from .paged_table import extract_pages
+
+        value = extract_pages(executor, step)
     elif extract_type == "table":
         value = _extract_table_value(executor, step)
     elif extract_type == "frames":

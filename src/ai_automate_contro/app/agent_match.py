@@ -14,13 +14,50 @@ from ai_automate_contro.plans.loader import load_plan
 
 
 _SEPARATOR = re.compile(r"[\s,，;；。]+")
-_KEY = re.compile(r"([\w.-]+?)\s*[=:：为]\s*")
+_EXPLICIT_KEY = re.compile(r"([\w.-]+)\s*[=:：]\s*")
+_WEI_KEY = re.compile(r"([\w.-]+?)\s*为\s*")
 _QUOTES = {'"': '"', "'": "'", "“": "”", "‘": "’"}
 
 
-def _split(query: str) -> tuple[str, list[tuple[str, str | None]]]:
-    words, pairs = [], []
+def _key(query: str, pos: int) -> re.Match | None:
+    return _EXPLICIT_KEY.match(query, pos) or _WEI_KEY.match(query, pos)
+
+
+def _task_prefix(plans: list[dict], query: str) -> tuple[int, set[str]]:
+    fields = {}
+    for plan in plans:
+        for field in (plan["name"], *plan["tags"]):
+            fields.setdefault(field.strip().casefold(), set()).add(plan["plan_id"])
+
+    # Protect whole leading names and tags, including words such as 用户行为分析.
+    # A longer field that consumes an assignment cannot compete on tag points.
+    prefix = 0
+    assigned_ids = set()
+    conflicts = set()
     pos = 0
+    phrase = ""
+    limit = max(map(len, fields), default=0)
+    while pos < len(query) and len(phrase) < limit:
+        if not assigned_ids and _EXPLICIT_KEY.match(query, pos):
+            break
+        boundary = _SEPARATOR.search(query, pos)
+        end = boundary.start() if boundary else len(query)
+        phrase = (phrase + " " if phrase else "") + query[pos:end].casefold()
+        pos = boundary.end() if boundary else end
+        ids = fields.get(phrase)
+        if ids:
+            if assigned_ids:
+                conflicts.update(ids - assigned_ids)
+            else:
+                prefix = end
+                if _key(query, pos):
+                    assigned_ids = ids
+    return prefix, conflicts
+
+
+def _split(query: str, pos: int) -> tuple[str, list[tuple[str, str | None]]]:
+    words = _SEPARATOR.split(query[:pos]) if pos else []
+    pairs = []
     unquoted = False
     while pos < len(query):
         separator = _SEPARATOR.match(query, pos)
@@ -29,10 +66,10 @@ def _split(query: str) -> tuple[str, list[tuple[str, str | None]]]:
                 unquoted = False
             pos = separator.end()
             continue
-        key = _KEY.match(query, pos)
+        key = _key(query, pos)
         if key:
             pos = key.end()
-            if query[pos - 1].isspace() and _KEY.match(query, pos):
+            if query[pos - 1].isspace() and _key(query, pos):
                 pairs.append((key[1], None))
                 continue
         close = _QUOTES.get(query[pos:pos + 1]) if key else None
@@ -118,7 +155,7 @@ def _inputs(path: Path, pairs: list[tuple[str, str | None]]) -> tuple[dict, list
                     value = json.loads(raw.casefold())
                 else:
                     raise ValueError
-                if _scalar_type(value) != expected:
+                if expected is None or _scalar_type(value) != expected:
                     raise ValueError
             except ValueError:
                 issues.append(f"变量类型不匹配：{key}")
@@ -128,10 +165,16 @@ def _inputs(path: Path, pairs: list[tuple[str, str | None]]) -> tuple[dict, list
 
 
 def match_plans(plans: list[dict], paths: dict[str, Path], query: str) -> dict:
-    phrase, pairs = _split(query)
+    leading = _SEPARATOR.match(query)
+    if leading:
+        query = query[leading.end():]
+    prefix, conflicts = _task_prefix(plans, query)
+    phrase, pairs = _split(query, prefix)
     matches = []
     if phrase:
         for plan in plans:
+            if plan["plan_id"] in conflicts:
+                continue
             score, reasons = _rank(plan, phrase)
             if score:
                 plan_id = plan["plan_id"]

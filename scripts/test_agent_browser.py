@@ -26,6 +26,15 @@ HTML = """<meta charset="utf-8">
   const old = document.querySelector('#person'); old.replaceWith(old.cloneNode(true))">替换</button>
 """
 
+FORM = """<meta charset="utf-8">
+<label for="person">姓名</label><input id="person">
+<label for="city">城市</label><select id="city">
+  <option value="hz">杭州</option><option value="sh">上海</option>
+</select>
+<textarea id="note" aria-label="备注"></textarea>
+<input aria-label="姓名拼音">
+"""
+
 
 class AgentBrowser(unittest.TestCase):
     def setUp(self):
@@ -88,7 +97,7 @@ class AgentBrowser(unittest.TestCase):
         async with self.server():
             tools = (await self.session.list_tools()).tools
             self.assertEqual({tool.name for tool in tools}, {"browser_" + name for name in (
-                "open", "observe", "interact", "batch", "extract", "verify", "save_plan", "close")})
+                "open", "observe", "interact", "batch", "fill_form", "extract", "verify", "save_plan", "close")})
             for tool in tools:
                 self.assertIn("request_id", tool.inputSchema["required"])
                 self.assertFalse(tool.inputSchema["additionalProperties"])
@@ -113,6 +122,179 @@ class AgentBrowser(unittest.TestCase):
             saved = await self.call("save_plan", "save")
             self.assertEqual(Path(saved["plan_path"]), self.plan)
             await self.call("close", "close")
+
+    def test_parameterized_recording_and_library_reuse(self):
+        asyncio.run(self.parameterized_reuse())
+
+    async def parameterized_reuse(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        async with self.server():
+            await self.call("open", "open")
+            refs = await self.observe("one")
+            await self.call("interact", "fill", op="fill", ref=refs["person"], value="  小明", variable="person")
+            refs = await self.observe("two")
+            await self.call("batch", "submit", actions=[
+                dict(op="fill", ref=refs["person"], value="  小明", variable="person"),
+                dict(op="select", ref=refs["city"], value="sh", variable="city"),
+                dict(op="check", ref=refs["agree"]),
+                dict(op="click", ref=refs["submit"]),
+            ])
+            refs = await self.observe("three")
+            await self.call("extract", "read", ref=refs["result"], kind="text")
+            await self.call("verify", "city", ref=refs["city"], kind="value", expected="sh",
+                            expected_variable="city")
+            await self.call("verify", "person", ref=refs["person"], kind="value", expected="  小明",
+                            expected_variable="person")
+            await self.call("save_plan", "save")
+        original = self.plan.read_bytes()
+        plan = json.loads(original)
+        self.assertEqual(plan["variables"], {"person": "  小明", "city": "sh"})
+        self.assertEqual([step["value"] for step in plan["steps"][2:5]],
+                         ["{{person}}", "{{person}}", "{{city}}"])
+        self.assertEqual([step["expected"] for step in plan["steps"][-2:]], ["{{city}}", "{{person}}"])
+        params = StdioServerParameters(command=CLI[0], args=[*CLI[1:], "mcp-library", "--file", str(self.plan)],
+                                       cwd=self.root, env=self.env)
+        async with asyncio.timeout(60), stdio_client(params) as streams, ClientSession(*streams) as library:
+            await library.initialize()
+            match = await library.call_tool("plan_match", dict(request_id="match", query="recorded person=小红 city=hz"))
+            data = match.structuredContent
+            args = dict(plan_id=data["selected_id"], variables=data["matches"][0]["variables"])
+            self.assertEqual(args["variables"], {"person": "小红", "city": "hz"})
+            check = await library.call_tool("plan_preflight", dict(request_id="check", **args))
+            self.assertFalse(check.isError, check)
+            self.assertEqual(check.structuredContent["variable_types"], {"person": "string", "city": "string"})
+            self.assertFalse((self.package / "output/agent-check").exists())
+            result = await library.call_tool("plan_run", dict(request_id="reuse", **args))
+            self.assertFalse(result.isError, result)
+            events = Path(result.structuredContent["output_dir"]) / "events.jsonl"
+            rows = [json.loads(line) for line in events.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([e["fields"]["value"] for e in rows if e["message"] == "value extracted"], ["小红/hz"])
+        self.assertEqual(original, self.plan.read_bytes())
+
+    def test_fill_form_replay(self):
+        self.page.write_text(FORM, encoding="utf-8")
+        asyncio.run(self.record_form())
+        plan = json.loads(self.plan.read_bytes())
+        self.assertEqual(plan["variables"], {"person": "  小明", "city": "sh"})
+        steps = plan["steps"][2:8]
+        self.assertEqual([(step["action"], step["type"]) for step in steps],
+                         [("element", "fill"), ("element", "select"), ("element", "fill"),
+                          *[("assert", "value")] * 3])
+        self.assertEqual([step["label"] for step in steps], ["姓名", "城市", "备注"] * 2)
+        for step in steps:
+            self.assertIs(step["exact"], True)
+            self.assertNotIn("selector", step)
+        values = ["{{person}}", "{{city}}", "  留言 "]
+        self.assertEqual([step["value"] for step in steps[:3]], values)
+        self.assertEqual([step["expected"] for step in steps[3:]], values)
+        proc = subprocess.run(
+            [*CLI, "agent-run", "--file", str(self.plan)], cwd=self.root, env={**os.environ, **self.env},
+            input=json.dumps(dict(version=1, request_id="replay", variables={"person": "小红", "city": "hz"})),
+            encoding="utf-8", capture_output=True, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        result = json.loads(proc.stdout)
+        self.assertEqual(result["status"], "passed")
+        events = Path(result["output_dir"]) / "events.jsonl"
+        rows = [json.loads(line) for line in events.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([e["fields"]["value"] for e in rows if e["message"] == "value extracted"],
+                         ["小红", "hz"])
+
+    async def record_form(self):
+        async with self.server():
+            await self.call("open", "open")
+            await self.observe("before")
+            fields = [dict(label="姓名", value="  小明", variable="person"),
+                      dict(label="城市", value="sh", variable="city"), dict(label="备注", value="  留言 ")]
+            invalid = await self.session.call_tool("browser_fill_form", dict(
+                request_id="selector", fields=[dict(fields[0], selector="#person")]))
+            self.assertTrue(invalid.isError)
+            result = await self.call("fill_form", "form", fields=fields)
+            self.assertEqual(result["completed"], 3)
+            refs = await self.observe("after")
+            for name in ("person", "city"):
+                await self.call("extract", name, ref=refs[name], kind="value")
+            await self.call("verify", "verify", ref=refs["city"], kind="value", expected="sh",
+                            expected_variable="city")
+            await self.call("save_plan", "save")
+
+    def test_fill_form_rejections(self):
+        for case, markup, completed in (
+            ("ambiguous", '<input aria-label="城市">', 0),
+            ("alias", '<label for="person">别名</label>', 0),
+            ("unobserved", "", 0),
+            ("conflict", "", 0),
+            ("disabled", '<script>city.options[1].disabled = true</script>', 0),
+            ("collision", '<script>city.options[0].label = "sh"</script>', 0),
+            ("multiple", '<script>city.multiple = true</script>', 0),
+            ("number", '<script>person.type = "number"</script>', 0),
+            ("replaced", '<script>person.oninput = () => city.replaceWith(city.cloneNode(true))</script>', 1),
+            ("changed", '<script>city.onchange = () => { city.value = "hz" }</script>', 2),
+            ("earlier", '<script>city.onchange = () => { person.value = "Bob" }</script>', 2),
+        ):
+            with self.subTest(case=case):
+                self.page.write_text(FORM + markup, encoding="utf-8")
+                self.package = self.root / case
+                self.plan = self.package / "plan.json"
+                asyncio.run(self.reject_form(case, completed))
+
+    async def reject_form(self, case, completed):
+        async with self.server():
+            await self.call("open", "open")
+            await self.observe("all")
+            if case == "unobserved":
+                await self.call("observe", "partial", limit=1)
+            fields = [dict(label="姓名", value="123", variable="person"),
+                      dict(label="别名" if case == "alias" else "城市", value="sh")]
+            if case == "conflict":
+                fields[1]["variable"] = "person"
+            failed = await self.call("fill_form", "form", status="failed", fields=fields)
+            self.assertEqual(failed["completed"], completed, failed)
+            await self.call("observe", "closed", status="failed")
+            await self.cannot_save()
+
+    def test_fill_form_requires_explicit_verification(self):
+        self.page.write_text(FORM, encoding="utf-8")
+        asyncio.run(self.unverified_form())
+
+    async def unverified_form(self):
+        async with self.server():
+            await self.call("open", "open")
+            refs = await self.observe("before")
+            await self.call("verify", "initial", ref=refs["city"], kind="value", expected="hz")
+            await self.call("fill_form", "form", fields=[dict(label="城市", value="sh")])
+            await self.cannot_save()
+
+    def test_invalid_recording_bindings(self):
+        for case in ("batch", "prior", "builtin", "last", "extracted_4", "bad.name", "click",
+                     "unknown_assertion", "mismatched_assertion"):
+            with self.subTest(case=case):
+                self.package = self.root / case
+                self.plan = self.package / "plan.json"
+                asyncio.run(self.invalid_binding(case))
+
+    async def invalid_binding(self, case):
+        async with self.server():
+            await self.call("open", "open")
+            refs = await self.observe("one")
+            if case in ("prior", "unknown_assertion", "mismatched_assertion"):
+                await self.call("interact", "person", op="fill", ref=refs["person"], variable="person", value="Amy")
+                refs = await self.observe("two")
+            if case.endswith("_assertion"):
+                failed = await self.call("verify", "invalid", status="failed", kind="value", ref=refs["person"],
+                                         expected="Amy" if case == "unknown_assertion" else "Amy ",
+                                         expected_variable="unknown" if case == "unknown_assertion" else "person")
+            else:
+                key = {"prior": "person", "batch": "person", "builtin": "config"}.get(case, case)
+                actions = [dict(op="fill", ref=refs["person"], value="Amy", variable="person")
+                           if case == "batch" else dict(op="click", ref=refs["submit"])]
+                actions.append(dict(op="click", ref=refs["submit"], variable=key) if case == "click" else
+                               dict(op="fill", ref=refs["person"], value="Bob", variable=key))
+                failed = await self.call("batch", "invalid", status="failed", actions=actions)
+            self.assertEqual(failed["completed"], 0)
+            await self.cannot_save()
 
     async def cannot_save(self):
         await self.call("save_plan", "save", status="failed")

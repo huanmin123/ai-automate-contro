@@ -28,7 +28,26 @@ def serve(root: Path, entries: list[Path]) -> int:
         "plan_id": {"type": "string"},
         "run_request_id": {"type": "string", "pattern": f"^{REQUEST_ID_PATTERN}$"},
     }
+    run_schema = schema({
+        "plan_id": {"type": "string"},
+        "variables": {"type": "object", "additionalProperties": {"type": ["string", "number", "boolean"]}},
+    })
+    identifier = {"type": "string", "pattern": f"^{REQUEST_ID_PATTERN}$"}
+    batch = {"plan_id": {"type": "string"}, "batch_id": identifier}
     tools = {
+        "plan_batch_status": (
+            "只读核实批次已完成项数与下一索引。未知或失败时核实现场，禁止自动重试。",
+            schema(batch),
+        ),
+        "plan_batch_next": (
+            "按明确授权只执行 index 指向的一项。每次传入相同有序清单，item_id 在包内跨批次防重。",
+            schema({**batch, "index": {"type": "integer", "minimum": 0}, "items": {
+                "type": "array", "minItems": 1, "maxItems": 100, "items": {
+                    "type": "object", "additionalProperties": False, "required": ["item_id", "variables"],
+                    "properties": {"item_id": identifier, "variables": run_schema["properties"]["variables"]},
+                },
+            }}),
+        ),
         "plan_match": (
             "按任务描述匹配计划并提取显式参数。仅建议，核对意图和副作用后再选择执行。",
             schema({"query": {"type": "string"}}),
@@ -45,12 +64,13 @@ def serve(root: Path, entries: list[Path]) -> int:
             "按名称或标签检索宿主绑定的计划。空字符串列出全部，结果中的 ID 仅本次服务有效。",
             schema({"query": {"type": "string"}}),
         ),
+        "plan_preflight": (
+            "静态检查可信计划和外部变量，返回可覆盖的变量类型。不会执行动作或预留运行编号。",
+            run_schema,
+        ),
         "plan_run": (
             "按明确选择的 ID 运行可信计划，可能有外部副作用。状态未知时先核查，禁止自动重试。",
-            schema({
-                "plan_id": {"type": "string"},
-                "variables": {"type": "object", "additionalProperties": {"type": ["string", "number", "boolean"]}},
-            }),
+            run_schema,
         ),
     }
 
@@ -73,6 +93,20 @@ def serve(root: Path, entries: list[Path]) -> int:
         entry = paths.get(arguments["plan_id"])
         if entry is None:
             return dict(version=1, request_id=request_id, status="rejected", output_dir=None, error="未知 plan_id")
+        if name in ("plan_batch_next", "plan_batch_status"):
+            from ai_automate_contro.app.agent_batch import batch_call
+
+            return await anyio.to_thread.run_sync(batch_call, root, entry, arguments)
+        if name == "plan_preflight":
+            from ai_automate_contro.app.agent_preflight import preflight_with_types
+
+            try:
+                _, variable_types = await anyio.to_thread.run_sync(
+                    preflight_with_types, entry, root, arguments["variables"],
+                )
+            except Exception as exc:
+                return dict(request_id=request_id, status="rejected", error=str(exc))
+            return dict(request_id=request_id, status="passed", variable_types=variable_types)
         return await anyio.to_thread.run_sync(
             run_and_bind, failures, root, entry, arguments, abandon_on_cancel=False,
         )

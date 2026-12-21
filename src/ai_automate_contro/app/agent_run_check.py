@@ -68,6 +68,7 @@ def check_agent_run() -> dict[str, Any]:
         invoke("unknown", variables={"missing": 1})
         invoke("boolean", variables={"count": True})
         invoke("number", variables={"flag": 1})
+        invoke("template", variables={"label": "prefix {{plan_dir}}"}, reason="模板")
         invoke("infinite", raw='{"version":1,"request_id":"infinite","variables":{"count":Infinity}}')
         variables["plan_dir"] = "reserved"
         plan(write)

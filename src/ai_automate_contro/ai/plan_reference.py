@@ -117,20 +117,33 @@ def guide(system, offered):
     return system.model_copy(update={"content": system.content + "\n\n" + hint})
 
 
+def _encoded_token(value):
+    if isinstance(value, str):
+        match = re.fullmatch(r'\s*\{\s*"ref"\s*:\s*"([0-9a-f]{8})"\s*\}\s*', value)
+        if match:
+            return match[1]
+    return None
+
+
 def encoded_reference(value):
-    return isinstance(value, str) and re.fullmatch(
-        r'\s*\{\s*"ref"\s*:\s*"[0-9a-f]{8}"\s*\}\s*', value
-    ) is not None
+    return _encoded_token(value) is not None
 
 
 def expand(terminal, call, offered, *, single=True):
     value = call["args"].get("plan_path")
-    if offered and call["name"] in offered[1] and encoded_reference(value) and not Path(value.strip()).exists():
-        raise ValueError("plan_path 收到了 JSON 字符串，本批未执行。核对目标后直接传本次枚举的短引用对象，"
-                         "不要加外层引号或转义；其他入口请传完整路径。")
+    turn = current_turn.get()
+    token = _encoded_token(value)
+    if token is not None:
+        current = offered and call["name"] in offered[1]
+        seen = turn is not None and (call["name"], token) in turn.shown_plan_refs
+        if (current or seen) and not Path(value.strip()).exists():
+            if current:
+                raise ValueError("plan_path 收到了 JSON 字符串，本批未执行。核对目标后直接传本次枚举的短引用对象，"
+                                 "不要加外层引号或转义；其他入口请传完整路径。")
+            raise ValueError("plan_path 收到了过期引用的 JSON 字符串，本批未执行。当前工具未提供引用，"
+                             "请核对目标后用实际完整路径重新提交尚需执行的调用。")
     if not isinstance(value, dict):
         return call
-    turn = current_turn.get()
     if not single or not offered or turn is None:
         raise ValueError("计划短引用仅限当次展示该引用的工具单独调用。")
     reference, visible = offered

@@ -55,6 +55,15 @@ class OutputIntent(unittest.TestCase):
                                                 planned_output_path=output)
 
             self.assertTrue(review(name)["ok"])
+            original = path.read_bytes()
+            annotated = review(f"{name}（写入当前 plan 包 output/text/{name}）")
+            self.assertFalse(annotated["ok"])
+            self.assertEqual(annotated["next_action"], "fix_plan")
+            self.assertIn(name + "）", [i["evidence"] for i in annotated["issues"]])
+            corrected = review(name)
+            self.assertTrue(corrected["ok"])
+            self.assertEqual(annotated["plan_signature"], corrected["plan_signature"])
+            self.assertEqual(path.read_bytes(), original)
             for invalid in (name + "（包内）", "错误.txt"):
                 result = review(invalid)
                 self.assertFalse(result["ok"])

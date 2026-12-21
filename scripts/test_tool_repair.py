@@ -45,6 +45,163 @@ class ToolRepair(unittest.TestCase):
         self.assertCountEqual(requests, ids)
         return [json.loads(m["content"]) for m in replies]
 
+    @staticmethod
+    def length(frames):
+        frames[1]["choices"][0]["finish_reason"] = "length"
+
+    @staticmethod
+    def reuse(identifier):
+        def change_id(frames):
+            frames[0]["choices"][0]["delta"]["tool_calls"][0]["id"] = identifier
+        return change_id
+
+    def test_length_replaces_progress_only_once_and_restores_tools(self):
+        def truncate(frames):
+            self.arguments('{"items":[{"title":"discard-progress"}]}')(frames)
+            self.length(frames)
+
+        self.damage[2] = truncate
+        self.turn(self.validate, gate.START, gate.START, self.read)
+        self.assertEqual(self.names(), ["validate_plan", progress.UPDATE, "read_plan_package"])
+        before, repair, restored = self.sent[1:4]
+        self.assertIn("当前入口参数示例", before["messages"][0]["content"])
+        self.assertNotIn("当前入口参数示例", repair["messages"][0]["content"])
+        self.assertEqual([t["function"]["name"] for t in repair["tools"]], [progress.UPDATE])
+        self.assertEqual(repair["messages"][1:], before["messages"][1:])
+        self.assertIn("不要续写", repair["messages"][0]["content"])
+        self.assertNotIn("不要续写", restored["messages"][0]["content"])
+        self.assertGreater(len(restored["tools"]), 1)
+        self.assertEqual(restored["messages"][-1]["tool_call_id"], "call_3")
+        self.assertNotIn("discard-progress", str(self.sent))
+        self.assertNotIn("call_2", str(self.agent.graph.get_state(self.agent._graph_config()).values["messages"]))
+        event, = [e for e in self.events if e.data.get("source_kind") == "tool_argument_repair"]
+        self.assertIn("length", event.data["error"])
+        self.assertIn("discard-progress", event.data["raw_calls"][0]["arguments"])
+
+    def test_partial_progress_event_turn(self):
+        def truncate(frames):
+            self.arguments('{"items":[')(frames)
+            self.length(frames)
+
+        self.damage[1] = truncate
+        self.replies = [gate.START, gate.START, "done"]
+        self.agent.run_event_turn("probe", self.events.append)
+        self.assertEqual(self.names(), [progress.UPDATE])
+        self.assertEqual(sum(e.kind == "work_plan_updated" for e in self.events), 1)
+        self.assertFalse(self.replies)
+
+    def test_untrusted_length_is_terminal(self):
+        for call, mutate in [
+            (self.validate, None), ([gate.START, self.read], None),
+            (gate.START, lambda delta: delta.update(content="unfinished")),
+            (gate.START, lambda delta: delta["tool_calls"][0].update(id=" ")),
+            (gate.START, lambda delta: delta["tool_calls"][0].update(index=1)),
+            (gate.START, lambda delta: delta["tool_calls"][0]["function"].update(arguments="")),
+        ]:
+            def damage(frames):
+                self.length(frames)
+                if mutate:
+                    mutate(frames[0]["choices"][0]["delta"])
+            with self.subTest(call=call, mutate=mutate):
+                self.damage[len(self.sent) + 1] = damage
+                self.replies = [call, "must not send"]
+                with self.assertRaisesRegex(ValueError, "模型响应不完整"):
+                    self.agent.ask_once("probe")
+                self.assertEqual(self.replies, ["must not send"])
+                self.assertEqual(self.names(), [])
+
+    def test_regeneration_never_dispatches_a_substitute(self):
+        def mixed(frames):
+            frames[0]["choices"][0]["delta"]["content"] = "unexpected text"
+
+        for reply, mutate in [
+            (gate.PATCH, None), (self.validate, None), ("done", None),
+            ([gate.START, self.validate], None), (gate.START, mixed),
+            (gate.START, self.length), (gate.START, self.arguments(BROKEN)),
+            ((progress.UPDATE, {}), None), (gate.START, "same"),
+        ]:
+            with self.subTest(reply=reply, mutate=mutate):
+                first = len(self.sent) + 1
+                self.damage[first] = self.length
+                if mutate:
+                    self.damage[first + 1] = self.reuse(f"call_{first}") if mutate == "same" else mutate
+                self.replies = [gate.START, reply, "must not send"]
+                with self.assertRaises(ValueError):
+                    self.agent.ask_once("probe")
+                self.assertEqual(self.replies, ["must not send"])
+                self.assertEqual(self.names(), [])
+                messages = self.agent.graph.get_state(self.agent._graph_config()).values["messages"]
+                self.assertFalse(any(getattr(m, "tool_calls", []) for m in messages))
+                self.assertNotIn("unexpected text", str(messages))
+
+    def test_regeneration_rejects_previous_dispatch_id(self):
+        self.damage = {2: self.length, 3: self.reuse("call_1")}
+        self.replies = [self.validate, gate.START, gate.START]
+        with self.assertRaisesRegex(ValueError, "新 ID"):
+            self.agent.ask_once("probe")
+        self.assertEqual(self.names(), ["validate_plan"])
+
+    def test_regeneration_rejects_temporary_id(self):
+        self.damage = {1: self.arguments(BROKEN), 2: self.length, 3: self.reuse("call_1")}
+        self.replies = [self.validate, gate.START, gate.START]
+        with self.assertRaisesRegex(ValueError, "新 ID"):
+            self.agent.ask_once("probe")
+        self.assertEqual(self.names(), [])
+
+    def test_length_cap_survives_success_and_resets_next_turn(self):
+        self.damage = {1: self.length, 3: self.length, 4: self.length}
+        self.replies = [gate.START, gate.START, gate.START, "must not send"]
+        with self.assertRaisesRegex(ValueError, "模型响应不完整"):
+            self.agent.ask_once("probe")
+        self.assertEqual(self.replies, ["must not send"])
+        self.assertEqual(self.names(), [progress.UPDATE])
+        self.turn(gate.START, gate.START)
+        self.assertEqual(self.names(), [progress.UPDATE, progress.UPDATE])
+
+    def test_regeneration_shares_progress_error_limit(self):
+        self.damage = {1: self.arguments(BROKEN), 2: self.length}
+        self.replies = [self.validate, gate.START, BAD_PROGRESS, "must not send"]
+        with self.assertRaisesRegex(ValueError, "纠正") as caught:
+            self.agent.ask_once("probe")
+        self.assertIn("in_progress", str(caught.exception))
+        self.assertEqual(self.replies, ["must not send"])
+        self.assertFalse(self.agent._work_plan_state()["items"])
+
+    def test_approval_resume_never_regenerates(self):
+        self.replies = [gate.PATCH, gate.START, "must not send"]
+        self.damage[2] = self.length
+        self.assertTrue(self.agent.ask_once("probe")["pending_approval"])
+        with patch.object(self.agent, "_emit_error") as errors:
+            self.agent.do_reject("do not apply")
+        self.assertIn("模型响应不完整", str(errors.call_args.args[0]))
+        self.assertEqual(self.replies, ["must not send"])
+        self.assertEqual(self.names(), [])
+
+    def test_regeneration_rechecks_context_and_cancel(self):
+        original = self.agent.context_budget
+
+        def estimate(*args, **kwargs):
+            budget = ContextBudget(5000) if self.sent else original
+            return budget.estimate(*args, **kwargs)
+
+        self.damage[1] = self.length
+        self.replies = [gate.START, "must not send"]
+        with patch.object(self.agent, "context_budget") as budget:
+            budget.estimate.side_effect = estimate
+            with self.assertRaisesRegex(ValueError, "上下文窗口不足"):
+                self.agent.ask_once("probe")
+        self.assertEqual(len(self.sent), 1)
+
+        def cancel(frames):
+            self.length(frames)
+            self.agent._cancel_agent_turn()
+        self.damage[2] = cancel
+        self.replies = [gate.START, "must not send"]
+        with self.assertRaises(VerificationCancelled):
+            self.agent.ask_once("probe")
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.names(), [])
+
     def test_bad_json_reasks_without_checkpointing_or_executing_batch(self):
         self.damage[1] = self.arguments(BROKEN, 1)
         self.turn([self.read, self.validate], self.validate)

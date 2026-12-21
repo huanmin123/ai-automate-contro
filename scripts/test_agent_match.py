@@ -23,7 +23,7 @@ class AgentMatch(unittest.TestCase):
         for plan in self.plans:
             path = root / plan["plan_id"] / "plan.json"
             path.parent.mkdir()
-            variables = dict(地区="private", sku="", count=1, enabled=True, last="", config="", data=[])
+            variables = dict(地区="private", 行为类型="", sku="", count=1, enabled=True, last="", config="", data=[])
             path.write_text(json.dumps(dict(variables=variables)), encoding="utf-8")
             self.paths[plan["plan_id"]] = path
 
@@ -53,13 +53,39 @@ class AgentMatch(unittest.TestCase):
         self.assertEqual(result["matches"][0]["variables"], {})
         self.assertEqual(self.match("库存查询 华南")["selected_id"], "p2")
 
+    def test_task_and_explicit_keys_containing_wei(self):
+        self.plans[0].update(name="用户行为分析", tags=["客户 行为统计"])
+        for task in ("用户行为分析", "客户 行为统计"):
+            self.assertEqual(self.match(task)["selected_id"], "p1")
+            for op in ("=", "：", " : "):
+                result = self.match(f"  {task} 行为类型{op}浏览")
+                self.assertEqual(result["selected_id"], "p1")
+                self.assertEqual(result["matches"][0]["variables"], {"行为类型": "浏览"})
+        result = self.match("用户行为分析 未知行为=浏览")
+        self.assertIsNone(result["selected_id"])
+        self.assertIn("主计划未声明变量：未知行为", result["matches"][0]["issues"])
+        self.assertFalse(self.match("用户行为分析=浏览")["matches"])
+
+    def test_assignment_after_short_task(self):
+        self.plans[0].update(name="库存", tags=["库存 地区为杭州"])
+        self.plans[1].update(tags=["库存查询", "库存报表", "库存明细"])
+        for task in ("库存 地区为杭州", "库存 地区=杭州"):
+            self.plans[1]["name"] = task
+            result = self.match(task)
+            self.assertEqual(result["selected_id"], "p1")
+            self.assertEqual(result["matches"][0]["variables"], {"地区": "杭州"})
+        self.plans[0]["tags"] = []
+        self.plans[1]["name"] = "库存 地区为杭州"
+        self.plans[2]["name"] = "库存"
+        self.assertIsNone(self.match("库存 地区为杭州")["selected_id"])
+
     def test_invalid_values(self):
         missing = self.match("华北 sku= count:2")
         self.assertIsNone(missing["selected_id"])
         self.assertEqual(missing["matches"][0]["variables"], {"count": 2})
         for invalid in ("sku=A sku=B", "sku=A sku=A", "count=1e999", "count=true",
                         'count="2"', "enabled=0", "sku={{last}}", "other=1", "last=x",
-                        "config=x", "data=3", "sku=", 'sku="open', 'sku="A"B', "sku=New York"):
+                        "config=x", "data=3", "data=1e999", "sku=", 'sku="open', 'sku="A"B', "sku=New York"):
             with self.subTest(invalid=invalid):
                 result = self.match("华北 地区为杭州 " + invalid)
                 self.assertIsNone(result["selected_id"])

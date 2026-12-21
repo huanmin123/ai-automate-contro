@@ -172,6 +172,81 @@ class References(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertIsNone(latest_for_source(self.root, self.plan_path))
 
+    def test_revoked_encoded_reference(self):
+        self.check_revoked(False)
+
+    def test_revoked_encoded_batch(self):
+        self.check_revoked(True)
+
+    def check_revoked(self, mixed):
+        from unittest.mock import patch
+        from ai_automate_contro.ai import langgraph_tools, plan_quality
+        name = "review_plan_quality"
+        saved = {}
+        dispatch = self.enterContext(patch.object(
+            langgraph_tools, "call_ai_terminal_tool", wraps=langgraph_tools.call_ai_terminal_tool))
+        paths = self.enterContext(patch.object(
+            plan_quality, "resolve_plan_path", wraps=plan_quality.resolve_plan_path))
+
+        def failed(body):
+            token = ref(body, name)
+            saved["encoded"] = json.dumps(token)
+            return name, dict(plan_path=token, user_request="打印 offline", planned_output_path="wrong.txt")
+
+        def stale(body):
+            self.assertFalse(json.loads(body["messages"][-1]["content"])["ok"])
+            self.assertNotIn("anyOf", schema(body, name))
+            saved["count"] = dispatch.call_count
+            call = name, dict(plan_path=saved["encoded"], user_request="打印 offline")
+            return [call, self.validate] if mixed else call
+
+        def retry(body):
+            self.assertEqual(dispatch.call_count, saved["count"])
+            kinds = ["invalid_arguments", "batch_rejected"] if mixed else ["invalid_arguments"]
+            request, *results = body["messages"][-len(kinds)-1:]
+            for call, msg, kind in zip(request["tool_calls"], results, kinds, strict=True):
+                self.assertEqual(msg["tool_call_id"], call["id"])
+                feedback = json.loads(msg["content"])
+                self.assertIs(feedback["executed"], False)
+                self.assertEqual(feedback["error_type"], kind)
+            self.assertIn("完整路径", results[0]["content"])
+            return name, dict(self.path, user_request="打印 offline")
+
+        result = self.ask(support.REVIEW_AND_RUN, self.groups, self.validate, failed, stale, retry)
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn(saved["encoded"], [c.args[0] for c in paths.call_args_list])
+        self.assertEqual(dispatch.call_count, saved["count"] + 1)
+
+    def test_shown_tokens_are_tool_and_turn_local(self):
+        from threading import Event
+        from unittest.mock import patch
+        from ai_automate_contro.ai import plan_reference as refs
+        from ai_automate_contro.ai.run_turn import RunTurn, current_turn
+
+        path = str(self.plan_path)
+        self.agent._runtime_context_state["current_plan_path"] = path
+        call = {"name": "validate_plan", "args": {"plan_path": '{"ref":"12345678"}'}}
+        for first in (True, False):
+            turn = RunTurn(self.agent, Event())
+            ctx = current_turn.set(turn)
+            try:
+                turn.plan_reference = refs.PlanReference(
+                    self.agent.thread_id, path, refs._identity(self.plan_path), "12345678")
+                _, preview = refs.offer(self.agent, self.agent.tools)
+                self.assertIn(call["name"], preview[1])
+                self.assertIs(refs.expand(self.agent, call, None), call)
+                if first:
+                    turn.shown_plan_refs.update({("run_plan", "12345678"), ("validate_plan", "87654321")})
+                    self.assertIs(refs.expand(self.agent, call, None), call)
+                    turn.shown_plan_refs.add(("validate_plan", "12345678"))
+                    with self.assertRaisesRegex(ValueError, "完整路径"):
+                        refs.expand(self.agent, call, None)
+                    with patch.object(Path, "exists", return_value=True):
+                        self.assertIs(refs.expand(self.agent, call, None), call)
+            finally:
+                current_turn.reset(ctx)
+                turn.close(False)
+
     def test_literal_paths_are_preserved(self):
         from unittest.mock import patch
         from ai_automate_contro.ai.plan_reference import expand

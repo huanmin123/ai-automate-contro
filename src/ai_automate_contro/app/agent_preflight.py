@@ -15,14 +15,14 @@ from ai_automate_contro.plans.validator import validate_plan_file
 from ai_automate_contro.support.paths import path_from_text
 
 
-def _scalar_type(value: Any) -> str:
+def _scalar_type(value: Any) -> str | None:
     if isinstance(value, bool):
         return "boolean"
     if isinstance(value, str):
         return "string"
     if isinstance(value, int) or (isinstance(value, float) and math.isfinite(value)):
         return "number"
-    raise ValueError("变量只允许字符串、布尔值和有限数值")
+    return None
 
 
 def _check_step(step: dict[str, Any], package: Path, checked: set[Path]) -> None:
@@ -58,6 +58,13 @@ def _check_step(step: dict[str, Any], package: Path, checked: set[Path]) -> None
 
 
 def preflight(entry: Path, project_root: Path, variables: dict[str, Any]) -> dict[str, Any]:
+    plan, _ = preflight_with_types(entry, project_root, variables)
+    return plan
+
+
+def preflight_with_types(
+    entry: Path, project_root: Path, variables: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, str]]:
     if entry.is_dir():
         raise ValueError("--file 必须指定 plan.json 文件")
     validation = validate_plan_file(entry, project_root)
@@ -73,15 +80,24 @@ def preflight(entry: Path, project_root: Path, variables: dict[str, Any]) -> dic
     if not isinstance(declared, dict):
         raise ValueError("主计划 variables 必须是 JSON 对象")
     builtins = _build_builtin_variables(project_root, package, package / "output", config, {}, {})
+    reserved = builtins.keys() | RESERVED_OUTPUT_VARIABLES
+    variable_types = {
+        name: kind for name, default in declared.items()
+        if name not in reserved and (kind := _scalar_type(default)) is not None
+    }
     for name, value in variables.items():
-        if name in builtins or name in RESERVED_OUTPUT_VARIABLES:
+        if name in reserved:
             raise ValueError(f"禁止覆盖运行时内置变量：{name}")
         if name not in declared:
             raise ValueError(f"主计划未声明变量：{name}")
-        if _scalar_type(declared[name]) != _scalar_type(value):
+        if name not in variable_types or _scalar_type(value) is None:
+            raise ValueError(f"变量只允许字符串、布尔值和有限数值：{name}")
+        if variable_types[name] != _scalar_type(value):
             raise ValueError(f"变量类型不匹配：{name}")
+        if isinstance(value, str) and "{{" in value:
+            raise ValueError(f"外部变量值禁止包含模板起始符 {{{{：{name}")
 
     checked: set[Path] = set()
     for step in plan["steps"]:
         _check_step(step, package, checked)
-    return plan
+    return plan, variable_types

@@ -152,6 +152,9 @@ class PlanBatchRejection:
 class BlindTransport(base.Transport):
     browser_recorded = False
     grep_recorded = False
+    browser_turn = None
+    previous_review = None
+    pending_revocation = None
 
     def reference_metadata(self, request, name, identifier):
         if name not in TARGETS:
@@ -166,7 +169,47 @@ class BlindTransport(base.Transport):
             if any(v.get("properties", {}).get("ref", {}).get("enum") == [self.reference.token]
                    for v in variants):
                 offer = dict(ref=self.reference.token, plan_path=self.reference.path)
+        if (offer and name == "review_plan_quality" and self.browser_turn is not None
+                and isinstance(self.trial, Trial) and offer["plan_path"] == str(self.trial.path)):
+            self.previous_review = (self.browser_turn, self.responses, identifier, offer, len(self.trial.trace))
         return dict(id=identifier, offer=offer)
+
+    def reject_unoffered_string(self, request, name, identifier, args):
+        reason = "unoffered encoded reference"
+        require(name == "review_plan_quality" and self.previous_review and self.reference is None
+                and name not in self.trial.reference_tools and self.trial.pending_rejection is None, reason)
+        turn, number, prior_id, offer, before = self.previous_review
+        value = args["plan_path"]
+        token = offer["ref"]
+        path = offer["plan_path"]
+        require(turn is self.browser_turn and turn is base.current_turn.get()
+                and (name, token) in turn.shown_plan_refs and turn.plan_reference is None
+                and number + 1 == self.responses and prior_id.strip() and prior_id != identifier
+                and path == str(self.trial.path) and len(self.trial.trace) == before + 1
+                and json.loads(value) == {"ref": token} and not Path(value.strip()).exists(), reason)
+        prior = loop.read(self.trial.root / f"reply-{number:02}.json")
+        require(prior["names"] == [name] and prior["id"] == prior_id and prior["offer"] == offer
+                and loop.read(self.trial.root / f"reference-{number:02}.json") == offer, reason)
+        original = json.loads(prior["arguments"]["0"], object_pairs_hook=loop.ae._unique)
+        dispatch = self.trial.trace[before]
+        require(original.get("plan_path") == {"ref": token} and dispatch["name"] == name
+                and dispatch["args"] == dict(original, plan_path=path)
+                and dispatch["result"].get("ok") is False and dispatch["result"].get("plan_path") == path, reason)
+        messages = json.loads(request.content)["messages"]
+        assistant, result = messages[-2:]
+        calls = assistant.get("tool_calls", [])
+        require(assistant["role"] == "assistant" and len(calls) == 1 and calls[0]["id"] == prior_id
+                and calls[0]["function"]["name"] == name
+                and json.loads(calls[0]["function"]["arguments"], object_pairs_hook=loop.ae._unique) == original
+                and result["role"] == "tool" and result["tool_call_id"] == prior_id, reason)
+        receipt = json.loads(result["content"], object_pairs_hook=loop.ae._unique)
+        require(receipt.get("ok") is False and receipt.get("plan_path") == path, reason)
+        checked = dict(args, plan_path=path)
+        require(not self.trial.allowed(name, checked) and not argument_errors([
+            dict(id=identifier, name=name, args=checked)
+        ]), "invalid call with revoked reference")
+        self.pending_revocation = dict(reply=number, tool_index=before + 1, failed_pair=messages[-2:])
+        self.trial.pending_rejection = (identifier, name, args)
 
     def reject_reference(self, name, identifier, args):
         # Only the production argument checker may see this call. Never resolve it.
@@ -205,7 +248,11 @@ class BlindTransport(base.Transport):
         require(feedback.get("tool") == name and feedback.get("error_type") == "invalid_arguments"
                 and feedback.get("ok") is False and feedback.get("executed") is False,
                 "missing rejected reference feedback")
-        if encoded_reference(args["plan_path"]):
+        if self.pending_revocation:
+            save(self.trial.root, f"rejected-revoked-{self.responses:02}",
+                 dict(self.pending_revocation, pair=[assistant, result]))
+            self.pending_revocation = None
+        elif encoded_reference(args["plan_path"]):
             save(self.trial.root, f"rejected-string-{self.responses:02}",
                  dict(offer=self.pending_offer, pair=[assistant, result]))
             self.pending_offer = None
@@ -458,7 +505,8 @@ def session(trial, transport):
         result = estimate(budget, system, tools, messages)
         caller = sys._getframe(1)
         if caller.f_globals is vars(terminal) and caller.f_code.co_name == "prepare_model":
-            transport.reference = base.current_turn.get().plan_reference
+            transport.browser_turn = base.current_turn.get()
+            transport.reference = transport.browser_turn.plan_reference
             transport.expected = ([base._convert_message_to_dict(m) for m in [system, *messages]],
                                   [live.convert_to_openai_tool(t) for t in tools])
         return result
