@@ -3,9 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ai_automate_contro.debug.failure_diagnosis import candidate_evidence, claim_attempt
 from ai_automate_contro.debug.failure_prepare import prepare_failure_debug_workspace
 from ai_automate_contro.debug.workspace import create_debug_workspace, inject_debug_steps, list_debug_workspaces
-from ai_automate_contro.ai import debug_fix
+from ai_automate_contro.ai import debug_fill_fix, debug_fix
 from ai_automate_contro.debug.workspace_io import (
     read_debug_manifest,
     reset_injected_file_to_source,
@@ -16,10 +17,10 @@ from ai_automate_contro.support.utils import dict_get
 
 
 AI_DEBUG_NEXT_ACTIONS = [
-    "先读取调试工作区 notes 和 injected-plan，再运行。",
-    "使用 run_debug_plan 运行调试工作区，带诊断信息复现问题。",
-    "检查 injected-plan 运行后产生的 output/debug 产物。",
-    "使用 patch_debug_workspace_json 做最小修改，然后重新校验和运行。",
+    "后续 workspace 使用本次返回的 workspace.root。先核对失败证据和副本，只有确需复现且获准才运行诊断。",
+    "支持候选时用 propose_debug_fix 预览，核对 analysis.output_dir 和失败步骤。获准后用 apply=true、run_after_apply=false 修复副本。",
+    "确认 applied 和 validation.ok 均为 true。其他修复用 patch_debug_workspace_json 最小修改并用 validate_debug_plan 校验。",
+    "校验通过且获准复验后单独调用 run_debug_plan，按副本 result.plan_path 读取其 output/ 下的产物。",
 ]
 
 
@@ -114,10 +115,27 @@ def propose_debug_fix_tool(
         log_lines=40,
         event_lines=80,
     )
-    proposals = debug_fix.build_debug_fix_proposals(analysis, source_plan_path, user_hint=user_hint)
+    diagnosis = analysis["diagnosis"]
+    rejection = None
+    try:
+        is_fill = debug_fill_fix.is_fill_workspace(workspace_root, analysis, source_plan_path)
+        if is_fill:
+            proposals = debug_fill_fix.fill_proposals(workspace_root, manifest, analysis, user_hint)
+    except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+        rejection = f"{type(exc).__name__}: {exc}"
+        proposals = []
+    else:
+        if diagnosis["kind"] != "locator":
+            rejection = diagnosis["reason"]
+            proposals = []
+        elif not is_fill:
+            proposals = debug_fix.build_debug_fix_proposals(
+                candidate_evidence(analysis), source_plan_path, user_hint=user_hint,
+            )
     selected = proposals[0] if proposals else None
     result: dict[str, Any] = {
         "ok": bool(proposals),
+        "diagnosis": diagnosis,
         "workspace": str(workspace_root),
         "analysis": {
             "status": analysis.get("status"),
@@ -125,17 +143,19 @@ def propose_debug_fix_tool(
             "failed_step": analysis.get("failed_step"),
             "plan_context": analysis.get("plan_context"),
             "hints": analysis.get("hints"),
+            "error": analysis.get("error"),
         },
         "proposals": proposals,
         "selected": selected,
         "applied": False,
         "notes": [
-            "此工具只会写入调试工作区的 injected-plan/。",
+            "自动修复只修改调试副本，在 output/debug/ 保留尝试记录与补丁。",
             "生成的 patch 经过明确审批并应用前，原始 plan 不会改变。",
         ],
     }
     if not proposals:
-        result["reason"] = "无法从失败证据中推断出受支持的自动修复候选。"
+        result["next_actions"] = [diagnosis["next_action"]]
+        result["reason"] = rejection or "无法从失败证据中推断出受支持的自动修复候选。"
         return result
     auto_apply_gate = debug_fix.auto_apply_gate(proposals, user_hint=user_hint)
     result["auto_apply_gate"] = auto_apply_gate
@@ -161,7 +181,6 @@ def propose_debug_fix_tool(
         )
         return result
 
-    reset_injected_file_to_source(manifest, "plan.json")
     selected_operations = debug_fix.selected_patch_operations(selected)
     if not selected_operations:
         result.update(
@@ -173,6 +192,21 @@ def propose_debug_fix_tool(
         )
         return result
 
+    try:
+        marker = claim_attempt(workspace_root, manifest, analysis, selected_operations)
+    except FileExistsError as exc:
+        result.update(
+            ok=False, duplicate=True, attempt_path=exc.filename,
+            reason="同一失败现场与修复方案已有尝试记录，未重写或自动复跑。",
+            next_actions=["核实上次尝试的副本和运行结果，需要时显式调用 run_debug_plan 复验。"],
+        )
+        return result
+    except (OSError, ValueError) as exc:
+        result.update(ok=False, reason=f"{type(exc).__name__}: {exc}",
+                      next_actions=["核对原件、快照、现场和尝试记录。"])
+        return result
+    result["attempt_path"] = str(marker)
+    reset_injected_file_to_source(manifest, "plan.json")
     patch_result = patch_debug_workspace_json(
         workspace_root,
         root="injected-plan",

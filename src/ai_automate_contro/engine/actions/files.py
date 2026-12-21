@@ -1,12 +1,56 @@
 from __future__ import annotations
 
 import csv
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 import json
 import re
+from pathlib import Path
 from typing import Any
+
+
+json_write_observer = ContextVar("json_write_observer", default=None)
+_write_observer = ContextVar("write_observer", default=None)
+
+
+@contextmanager
+def observe_writes(callback):
+    token = _write_observer.set(callback)
+    try:
+        yield
+    finally:
+        _write_observer.reset(token)
+
+
+def record_write_receipt(
+    receipts: dict[str, Any], output_root: Path, path: Path, category: str, append: bool, match: bool | None
+) -> None:
+    if not path.is_relative_to(output_root):
+        return
+    items = receipts["items"]
+    if len(items) >= 20:
+        receipts["truncated"] = True
+        return
+    item = {"type": category, "relative_path": path.relative_to(output_root).as_posix(), "append": append}
+    if match is not None:
+        item["matches_previous_text_extract"] = match
+    items.append(item)
+
+
+def observing_writes() -> bool:
+    return _write_observer.get() is not None
+
+
+def _notify_write(executor: Any, path: Path, category: str, append: bool = False, *, text: str | None = None) -> None:
+    observer = _write_observer.get()
+    if observer is not None:
+        match = None
+        if text is not None and not append and executor.previous_text_extract is not None:
+            match = text == executor.previous_text_extract
+        observer(executor.state.output_dir, path, category, append, match)
 
 
 EXCEL_A1_RE = re.compile(r"^[A-Za-z]{1,3}[1-9][0-9]*(?::[A-Za-z]{1,3}[1-9][0-9]*)?$")
@@ -17,6 +61,10 @@ def write_json_file(executor: Any, raw_path: str, value: Any, *, category: str =
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", encoding="utf-8") as file:
         json.dump(value, file, ensure_ascii=False, indent=indent)
+    _notify_write(executor, output_path, category)
+    observer = json_write_observer.get()
+    if category == "json" and observer is not None:
+        observer(executor.state.output_dir, output_path, value, indent)
     executor.state.logger.log("info", "json written", path=str(output_path))
 
 
@@ -25,7 +73,9 @@ def write_text_file(executor: Any, raw_path: str, content: Any, *, append: bool)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     mode = "a" if append else "w"
     with output_path.open(mode, encoding="utf-8") as file:
-        file.write(_coerce_text_content(content))
+        text = _coerce_text_content(content)
+        file.write(text)
+    _notify_write(executor, output_path, "text", append, text=text)
     log_message = "text appended" if append else "text written"
     executor.state.logger.log("info", log_message, path=str(output_path))
 
@@ -52,6 +102,7 @@ def write_csv_file(executor: Any, raw_path: str, rows: list[Any], headers: list[
         else:
             writer = csv.writer(file)
             writer.writerows(rows)
+    _notify_write(executor, output_path, "csv")
     executor.state.logger.log("info", "csv written", path=str(output_path))
 
 
@@ -78,6 +129,7 @@ def write_excel_file(executor: Any, step: dict[str, Any]) -> None:
         )
 
     workbook.save(output_path)
+    _notify_write(executor, output_path, "excel")
     executor.state.logger.log("info", "excel written", path=str(output_path))
 
 

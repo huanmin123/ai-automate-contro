@@ -3,11 +3,14 @@ from __future__ import annotations
 import json
 import time
 from datetime import UTC, datetime, time as datetime_time, timedelta, timezone
+from functools import wraps
 from pathlib import Path
+from uuid import uuid4
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from ai_automate_contro.app.command_helpers import run_plan
+from ai_automate_contro.app.schedule_storage import atomic_json, schedule_lock
 from ai_automate_contro.plans.validator import validate_plan_file
 from ai_automate_contro.support.paths import is_absolute_path_text, path_from_text
 
@@ -18,10 +21,38 @@ SUPPORTED_TRIGGER_TYPES = {"daily", "interval"}
 SUPPORTED_CONCURRENCY = {"skip"}
 
 
+def _metadata_transaction(func):
+    @wraps(func)
+    def locked(project_root, *args, **kwargs):
+        with schedule_lock(Path(project_root).resolve()):
+            return func(project_root, *args, **kwargs)
+    return locked
+
+
+def _require_idle(root: Path, identifier: str) -> None:
+    with schedule_lock(root, identifier) as acquired:
+        if not acquired or load_schedule_state(root).get(identifier, {}).get("last_status") == "running":
+            raise ValueError(f"schedule 正在运行或待核实：{identifier}，请查看 schedule list。")
+
+
+@_metadata_transaction
 def list_schedules(project_root: str | Path) -> dict[str, Any]:
     root = Path(project_root).resolve()
     config = load_schedule_config(root)
     state = load_schedule_state(root)
+    pending = []
+    changed = False
+    for identifier, record in state.items():
+        if record.get("last_status") != "running":
+            continue
+        if not record.get("run_id"):
+            record["run_id"] = uuid4().hex
+            changed = True
+        with schedule_lock(root, identifier) as acquired:
+            pending.append({"id": identifier, "run_id": record["run_id"], "active": not acquired,
+                            "last_started_at": record.get("last_started_at")})
+    if changed:
+        save_schedule_state(root, state)
     schedules = [
         _schedule_public_summary(root, schedule, state.get(str(schedule.get("id")), {}))
         for schedule in config["schedules"]
@@ -31,6 +62,7 @@ def list_schedules(project_root: str | Path) -> dict[str, Any]:
         "path": str(schedule_config_path(root)),
         "state_path": str(schedule_state_path(root)),
         "schedules": schedules,
+        "pending": pending,
     }
 
 
@@ -61,40 +93,44 @@ def add_schedule(
         first_error = validation.errors[0].format() if validation.errors else str(resolved_plan_file)
         raise ValueError(f"schedule plan 校验失败：{first_error}")
 
-    config = load_schedule_config(root)
-    existing_index = _find_schedule_index(config, normalized_id)
-    if existing_index is not None and not replace:
-        raise ValueError(f"schedule 已存在：{normalized_id}。需要覆盖时使用 --replace。")
-    now = _utc_now_text()
-    schedule = {
-        "id": normalized_id,
-        "enabled": enabled,
-        "plan_file": str(resolved_plan_file),
-        "project_root": str(schedule_root),
-        "timezone": timezone_name,
-        "trigger": normalized_trigger,
-        "concurrency": concurrency,
-        "timeout_seconds": timeout_seconds,
-        "run_name": run_name or "",
-        "created_at": now,
-        "updated_at": now,
-    }
-    if existing_index is None:
-        config["schedules"].append(schedule)
-    else:
-        previous_created_at = config["schedules"][existing_index].get("created_at") or now
-        schedule["created_at"] = previous_created_at
-        config["schedules"][existing_index] = schedule
-    save_schedule_config(root, config)
-    return {
-        "ok": True,
-        "schedule": _schedule_public_summary(root, schedule, load_schedule_state(root).get(normalized_id, {})),
-    }
+    with schedule_lock(root):
+        _require_idle(root, normalized_id)
+        config = load_schedule_config(root)
+        existing_index = _find_schedule_index(config, normalized_id)
+        if existing_index is not None and not replace:
+            raise ValueError(f"schedule 已存在：{normalized_id}。需要覆盖时使用 --replace。")
+        now = _utc_now_text()
+        schedule = {
+            "id": normalized_id,
+            "enabled": enabled,
+            "plan_file": str(resolved_plan_file),
+            "project_root": str(schedule_root),
+            "timezone": timezone_name,
+            "trigger": normalized_trigger,
+            "concurrency": concurrency,
+            "timeout_seconds": timeout_seconds,
+            "run_name": run_name or "",
+            "created_at": now,
+            "updated_at": now,
+        }
+        if existing_index is None:
+            config["schedules"].append(schedule)
+        else:
+            previous_created_at = config["schedules"][existing_index].get("created_at") or now
+            schedule["created_at"] = previous_created_at
+            config["schedules"][existing_index] = schedule
+        save_schedule_config(root, config)
+        return {
+            "ok": True,
+            "schedule": _schedule_public_summary(root, schedule, load_schedule_state(root).get(normalized_id, {})),
+        }
 
 
+@_metadata_transaction
 def remove_schedule(project_root: str | Path, schedule_id: str) -> dict[str, Any]:
     root = Path(project_root).resolve()
     normalized_id = _normalize_schedule_id(schedule_id)
+    _require_idle(root, normalized_id)
     config = load_schedule_config(root)
     original_count = len(config["schedules"])
     config["schedules"] = [schedule for schedule in config["schedules"] if schedule.get("id") != normalized_id]
@@ -107,7 +143,7 @@ def remove_schedule(project_root: str | Path, schedule_id: str) -> dict[str, Any
         config_removed = _remove_file_if_exists(schedule_config_path(root))
     state = load_schedule_state(root)
     remaining_ids = {str(schedule.get("id") or "") for schedule in config["schedules"]}
-    state = {state_id: value for state_id, value in state.items() if state_id in remaining_ids}
+    state = {state_id: value for state_id, value in state.items() if state_id in remaining_ids or value.get("last_status") == "running"}
     state_removed = False
     if state:
         save_schedule_state(root, state)
@@ -122,6 +158,7 @@ def remove_schedule(project_root: str | Path, schedule_id: str) -> dict[str, Any
     }
 
 
+@_metadata_transaction
 def set_schedule_enabled(project_root: str | Path, schedule_id: str, enabled: bool) -> dict[str, Any]:
     root = Path(project_root).resolve()
     normalized_id = _normalize_schedule_id(schedule_id)
@@ -139,39 +176,78 @@ def set_schedule_enabled(project_root: str | Path, schedule_id: str, enabled: bo
 def run_schedule_now(project_root: str | Path, schedule_id: str) -> dict[str, Any]:
     root = Path(project_root).resolve()
     normalized_id = _normalize_schedule_id(schedule_id)
-    config = load_schedule_config(root)
-    schedule = _require_schedule(config, normalized_id)
-    state = load_schedule_state(root)
-    result = _run_schedule_entry(root, schedule, state, reason="run-now")
-    save_schedule_state(root, state)
-    return result
+    return _claim_and_run(root, normalized_id, manual=True)
 
 
 def run_due_schedules(project_root: str | Path) -> dict[str, Any]:
     root = Path(project_root).resolve()
-    config = load_schedule_config(root)
-    state = load_schedule_state(root)
-    results: list[dict[str, Any]] = []
-    for schedule in config["schedules"]:
-        schedule_id = str(schedule.get("id") or "")
-        schedule_state = state.get(schedule_id, {})
-        if not schedule.get("enabled", True):
-            results.append({"id": schedule_id, "due": False, "skipped": True, "reason": "disabled"})
-            continue
-        due_at = compute_next_run_at(schedule, schedule_state)
-        now = _now_in_timezone(str(schedule.get("timezone") or "Asia/Shanghai"))
-        if due_at is None or due_at > now:
-            results.append(
-                {
-                    "id": schedule_id,
-                    "due": False,
-                    "next_run_at": due_at.isoformat(timespec="seconds") if due_at else "",
-                }
-            )
-            continue
-        results.append(_run_schedule_entry(root, schedule, state, reason="due"))
-    save_schedule_state(root, state)
+    with schedule_lock(root):
+        config = load_schedule_config(root)
+    results = [_claim_and_run(root, item["id"], manual=False) for item in config["schedules"]]
     return {"ok": True, "ran": [result for result in results if result.get("ran")], "results": results}
+
+
+def _claim_and_run(root: Path, identifier: str, *, manual: bool) -> dict[str, Any]:
+    skipped = {"id": identifier, "ran": False, "due": False, "skipped": True}
+    with schedule_lock(root, identifier) as acquired:
+        if not acquired:
+            return {**skipped, "ok": False, "error": "schedule 正在运行", "reason": "busy"}
+        with schedule_lock(root):
+            config = load_schedule_config(root)
+            if not manual and _find_schedule_index(config, identifier) is None:
+                return skipped
+            schedule = _require_schedule(config, identifier)
+            state = load_schedule_state(root)
+            previous = state.get(identifier, {})
+            if previous.get("last_status") == "running":
+                return {**skipped, "ok": False, "reason": "unresolved",
+                        "error": "上次运行未核实，请查看 schedule list 并核实后 resolve。"}
+            if not manual:
+                if not schedule.get("enabled", True):
+                    return skipped
+                due = compute_next_run_at(schedule, previous)
+                now = _now_in_timezone(schedule.get("timezone") or "Asia/Shanghai")
+                if due is None or due.astimezone(UTC) > now.astimezone(UTC):
+                    return {"id": identifier, "due": False, "next_run_at": due.isoformat() if due else ""}
+            record = {"last_started_at": _utc_now_text(), "last_status": "running",
+                      "run_id": uuid4().hex, "last_reason": "run-now" if manual else "due",
+                      "last_error": "", "last_output_dir": ""}
+            if "resolution" in previous:
+                record["resolution"] = previous["resolution"]
+            state[identifier] = record
+            save_schedule_state(root, state)
+
+        result = _run_schedule_entry(root, schedule, record)
+        with schedule_lock(root):
+            latest = load_schedule_state(root)
+            record["next_run_at"] = _next_run_text(schedule, record)
+            latest[identifier] = record
+            save_schedule_state(root, latest)
+        return result
+
+
+def resolve_schedule(project_root: str | Path, schedule_id: str, *, run_id: str, evidence: str) -> dict[str, Any]:
+    root = Path(project_root).resolve()
+    identifier = _normalize_schedule_id(schedule_id)
+    if not evidence.strip() or not run_id.strip():
+        raise ValueError("必须提供运行标识和人工核实依据。")
+    with schedule_lock(root, identifier) as acquired:
+        if not acquired:
+            raise ValueError("schedule 正在运行，不能解除。")
+        with schedule_lock(root):
+            state = load_schedule_state(root)
+            record = state.get(identifier, {})
+            if record.get("last_status") != "running" or record.get("run_id") != run_id:
+                raise ValueError("没有匹配的待核实运行，请重新查看 schedule list。")
+            now = _utc_now_text()
+            record.update(last_status="resolved", resolved_at=now, evidence=evidence,
+                          resolution={"run_id": run_id, "last_started_at": record.get("last_started_at"),
+                                      "resolved_at": now, "evidence": evidence})
+            config = load_schedule_config(root)
+            index = _find_schedule_index(config, identifier)
+            record["next_run_at"] = _next_run_text(config["schedules"][index], record) if index is not None else ""
+            save_schedule_state(root, state)
+            return {"ok": True, "id": identifier, "state": record}
 
 
 def run_schedule_daemon(project_root: str | Path, *, poll_seconds: float = 60.0, once: bool = False) -> dict[str, Any]:
@@ -189,6 +265,9 @@ def run_schedule_daemon(project_root: str | Path, *, poll_seconds: float = 60.0,
 
 def compute_next_run_at(schedule: dict[str, Any], state: dict[str, Any]) -> datetime | None:
     timezone_name = str(schedule.get("timezone") or "Asia/Shanghai")
+    if state.get("last_status") == "running":
+        return None
+    baseline = state.get("resolved_at") if state.get("last_status") == "resolved" else state.get("last_started_at")
     tz = _load_timezone(timezone_name)
     trigger = schedule.get("trigger", {})
     if not isinstance(trigger, dict):
@@ -198,7 +277,7 @@ def compute_next_run_at(schedule: dict[str, Any], state: dict[str, Any]) -> date
         every_seconds = float(trigger.get("every_seconds", 0))
         if every_seconds <= 0:
             return None
-        last_started = _parse_utc_datetime(state.get("last_started_at"))
+        last_started = _parse_utc_datetime(baseline)
         if last_started is None:
             created = _parse_utc_datetime(schedule.get("created_at")) or datetime.now(UTC)
             if bool(trigger.get("run_immediately", False)):
@@ -210,10 +289,9 @@ def compute_next_run_at(schedule: dict[str, Any], state: dict[str, Any]) -> date
         hour, minute = _parse_daily_at(at_text)
         now = _now_in_timezone(timezone_name)
         scheduled_today = datetime.combine(now.date(), datetime_time(hour=hour, minute=minute), tzinfo=tz)
-        last_started_local = (_parse_utc_datetime(state.get("last_started_at")) or datetime.min.replace(tzinfo=UTC)).astimezone(tz)
-        if now <= scheduled_today and last_started_local < scheduled_today:
-            return scheduled_today
-        if last_started_local < scheduled_today <= now:
+        # Comparing two datetimes with the same tzinfo ignores fold during a clock rollback.
+        last_started = _parse_utc_datetime(baseline)
+        if last_started is None or last_started < scheduled_today.astimezone(UTC):
             return scheduled_today
         return scheduled_today + timedelta(days=1)
     return None
@@ -240,9 +318,7 @@ def save_schedule_config(project_root: str | Path, config: dict[str, Any]) -> No
         "version": int(config.get("version", 1)),
         "schedules": sorted(config.get("schedules", []), key=lambda item: str(item.get("id", ""))),
     }
-    with path.open("w", encoding="utf-8") as file:
-        json.dump(normalized, file, ensure_ascii=False, indent=2)
-        file.write("\n")
+    atomic_json(path, normalized)
 
 
 def load_schedule_state(project_root: str | Path) -> dict[str, Any]:
@@ -259,9 +335,7 @@ def load_schedule_state(project_root: str | Path) -> dict[str, Any]:
 def save_schedule_state(project_root: str | Path, state: dict[str, Any]) -> None:
     path = schedule_state_path(project_root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as file:
-        json.dump(state, file, ensure_ascii=False, indent=2)
-        file.write("\n")
+    atomic_json(path, state)
 
 
 def schedule_config_path(project_root: str | Path) -> Path:
@@ -283,31 +357,15 @@ def _remove_file_if_exists(path: Path) -> bool:
 def _run_schedule_entry(
     default_project_root: Path,
     schedule: dict[str, Any],
-    state: dict[str, Any],
-    *,
-    reason: str,
+    schedule_state: dict[str, Any],
 ) -> dict[str, Any]:
-    schedule_id = str(schedule.get("id") or "")
-    schedule_state = dict(state.get(schedule_id, {}))
+    schedule_id = schedule["id"]
     schedule_root = _resolve_schedule_project_root(default_project_root, schedule.get("project_root"))
     plan_file = _resolve_plan_file(schedule_root, schedule.get("plan_file", ""))
     timeout_seconds = schedule.get("timeout_seconds")
     deadline = time.monotonic() + float(timeout_seconds) if timeout_seconds not in (None, "") else None
 
     validation = validate_plan_file(plan_file, schedule_root)
-    started_at = _utc_now_text()
-    schedule_state.update(
-        {
-            "last_started_at": started_at,
-            "last_status": "running",
-            "last_reason": reason,
-            "last_error": "",
-            "last_output_dir": "",
-        }
-    )
-    state[schedule_id] = schedule_state
-    save_schedule_state(default_project_root, state)
-
     if not validation.ok:
         error = validation.errors[0].format() if validation.errors else "plan 校验失败"
         schedule_state.update(
@@ -315,10 +373,8 @@ def _run_schedule_entry(
                 "last_finished_at": _utc_now_text(),
                 "last_status": "failed",
                 "last_error": error,
-                "next_run_at": _next_run_text(schedule, schedule_state),
             }
         )
-        state[schedule_id] = schedule_state
         return {"ok": False, "ran": False, "id": schedule_id, "error": error}
 
     def interrupt_checker() -> bool:
@@ -338,10 +394,8 @@ def _run_schedule_entry(
                 "last_finished_at": _utc_now_text(),
                 "last_status": "failed",
                 "last_error": str(error),
-                "next_run_at": _next_run_text(schedule, schedule_state),
             }
         )
-        state[schedule_id] = schedule_state
         return {"ok": False, "ran": True, "id": schedule_id, "error": str(error)}
 
     schedule_state.update(
@@ -350,10 +404,8 @@ def _run_schedule_entry(
             "last_status": result.status,
             "last_error": result.error or "",
             "last_output_dir": result.output_dir,
-            "next_run_at": _next_run_text(schedule, schedule_state),
         }
     )
-    state[schedule_id] = schedule_state
     return {
         "ok": result.status == "passed",
         "ran": True,
@@ -376,14 +428,14 @@ def _schedule_public_summary(root: Path, schedule: dict[str, Any], state: dict[s
         "concurrency": schedule.get("concurrency", "skip"),
         "timeout_seconds": schedule.get("timeout_seconds"),
         "run_name": schedule.get("run_name") or "",
-        "next_run_at": next_run_at.isoformat(timespec="seconds") if next_run_at else "",
+        "next_run_at": next_run_at.isoformat() if next_run_at else "",
         "state": state,
     }
 
 
 def _next_run_text(schedule: dict[str, Any], state: dict[str, Any]) -> str:
     next_run = compute_next_run_at(schedule, state)
-    return next_run.isoformat(timespec="seconds") if next_run else ""
+    return next_run.isoformat() if next_run else ""
 
 
 def _find_schedule_index(config: dict[str, Any], schedule_id: str) -> int | None:
@@ -465,7 +517,7 @@ def _now_in_timezone(timezone_name: str) -> datetime:
 
 
 def _utc_now_text() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat()
 
 
 def _parse_utc_datetime(value: Any) -> datetime | None:

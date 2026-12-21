@@ -46,10 +46,11 @@
 - `steps`: `swipe` 分段数量，默认 `10`
 - `duration_ms`: `swipe` 持续时间，默认 `300`
 - `touch`: `swipe` 是否优先使用 Chromium CDP 触摸事件，默认 `true`
-- `dom_touch_fallback`: `swipe` 的 CDP 触摸事件成功后，是否再向页面派发一轮 DOM 级 `touchstart` / `touchmove` / `touchend` 事件，默认 `true`。部分页面只监听 DOM touch 事件而不响应 CDP 输入层事件，关闭后这类页面可能收不到滑动
-- `fallback_to_mouse`: 触摸事件不可用时是否回退鼠标拖动，默认 `true`；设为 `false` 且触摸事件失败时步骤直接报错
+- `fallback_to_mouse`: 仅在无法建立 CDP 会话时允许回退为鼠标拖动，默认 `true`。设置 `touch: false` 可直接使用鼠标。
 
-`swipe` 的触摸链路依赖 Chromium CDP（`Input.dispatchTouchEvent`），只有 `browser_type: chromium` 可用；Firefox 和 WebKit 上触摸事件会失败并按 `fallback_to_mouse` 回退为鼠标按下、逐步移动、释放的模拟拖动。
+一次 `swipe` 只发起一轮手势。开始派发后，即使首个触摸事件发送失败或会话释放失败，也会报错并停止，不会再用鼠标重放。
+
+旧版会额外合成 DOM 触摸事件，可能把滑动转给其他元素。依赖合成事件的页面可能不再响应。请检查当前视口内的起点坐标是否命中目标，尤其是在切换设备预设或滚动页面后。
 
 ## 示例
 

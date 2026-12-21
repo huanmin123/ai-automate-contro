@@ -11,27 +11,26 @@ requires-python = ">=3.11"
 dependencies = [
   "playwright==1.59.0",
   "openai>=2.36.0,<3.0.0",
-  "anthropic>=1.6.0,<2.0.0",
-  "google-genai>=2.23.0,<3.0.0",
+  "httpx>=0.28.0,<1.0.0",
   "jsonschema==4.26.0",
   "langchain==1.2.18",
   "langgraph==1.1.10",
   "langgraph-checkpoint-sqlite==3.0.3",
   "langchain-openai==1.2.1",
-  "langchain-anthropic==1.7.2",
-  "langchain-google-genai==4.4.0",
   "typing_extensions>=4.15.0",
   "pydantic>=2.13.4",
   "Pillow>=11.0.0",
   "openpyxl>=3.1.0,<4.0.0",
   "rich>=13.9.4,<16.0.0",
   "textual>=8.2.0,<9.0.0",
+  "pyperclip>=1.9.0,<2.0.0; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
+mcp = ["mcp>=1.30,<2"]
 desktop = [
   "pyautogui>=0.9.54,<1.0.0",
-  "pyperclip>=1.9.0,<2.0.0",
+  "pyperclip>=1.9.0,<2.0.0; sys_platform != 'win32'",
   "mss>=10.0.0,<11.0.0",
   "opencv-python>=4.10.0,<5.0.0",
   "pywinauto>=0.6.8,<1.0.0; sys_platform == 'win32'",

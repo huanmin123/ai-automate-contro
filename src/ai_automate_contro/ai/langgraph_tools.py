@@ -13,9 +13,14 @@ from ai_automate_contro.ai.terminal_tool_registry import (
     call_ai_terminal_tool,
     check_ai_terminal_tool_registry,
 )
-from ai_automate_contro.ai.plan_quality import compute_plan_signature, review_plan_quality_tool as review_plan_quality_direct
+from ai_automate_contro.ai.plan_quality import (
+    compute_plan_signature,
+    required_fill_inputs,
+    review_plan_quality_tool as review_plan_quality_direct,
+)
+from ai_automate_contro.plans.loader import load_plan
+from ai_automate_contro.support.paths import path_from_text
 from ai_automate_contro.ai.plan_tools import resolve_plan_path
-from ai_automate_contro.ai.work_plan import validate_work_plan_transition
 
 
 def build_langchain_tools(
@@ -29,7 +34,6 @@ def build_langchain_tools(
     inspection_confirmation_handler: Callable[[str], bool] | None = None,
     run_event_handler: Callable[[str, dict[str, Any]], None] | None = None,
     quality_gate_provider: Callable[[], dict[str, Any]] | None = None,
-    work_plan_state_provider: Callable[[], dict[str, Any]] | None = None,
 ) -> list[StructuredTool]:
     _ensure_langchain_tool_registry_consistent()
     return [
@@ -44,7 +48,6 @@ def build_langchain_tools(
             inspection_confirmation_handler=inspection_confirmation_handler,
             run_event_handler=run_event_handler,
             quality_gate_provider=quality_gate_provider,
-            work_plan_state_provider=work_plan_state_provider,
         )
         for tool_name in AI_TERMINAL_TOOL_SPECS
     ]
@@ -68,7 +71,6 @@ def _build_structured_tool(
     inspection_confirmation_handler: Callable[[str], bool] | None,
     run_event_handler: Callable[[str, dict[str, Any]], None] | None,
     quality_gate_provider: Callable[[], dict[str, Any]] | None,
-    work_plan_state_provider: Callable[[], dict[str, Any]] | None,
 ) -> StructuredTool:
     spec = AI_TERMINAL_TOOL_SPECS[tool_name]
     return StructuredTool.from_function(
@@ -83,7 +85,6 @@ def _build_structured_tool(
             inspection_confirmation_handler=inspection_confirmation_handler,
             run_event_handler=run_event_handler,
             quality_gate_provider=quality_gate_provider,
-            work_plan_state_provider=work_plan_state_provider,
         ),
         name=tool_name,
         description=spec.description,
@@ -103,7 +104,6 @@ def _make_tool_function(
     inspection_confirmation_handler: Callable[[str], bool] | None,
     run_event_handler: Callable[[str, dict[str, Any]], None] | None,
     quality_gate_provider: Callable[[], dict[str, Any]] | None,
-    work_plan_state_provider: Callable[[], dict[str, Any]] | None,
 ) -> Callable[..., str]:
     def _tool(**kwargs: Any) -> str:
         kwargs = _json_safe_tool_payload(kwargs)
@@ -132,13 +132,6 @@ def _make_tool_function(
             except Exception:
                 pass
         try:
-            if tool_name == "update_work_plan":
-                current_plan = work_plan_state_provider() if work_plan_state_provider is not None else {}
-                validate_work_plan_transition(
-                    current_plan.get("lifecycle", "") if isinstance(current_plan, dict) else "",
-                    operation=kwargs.get("operation", "continue"),
-                    items=kwargs.get("items"),
-                )
             if tool_name == "run_plan":
                 _enforce_run_plan_quality_gate(project_root, kwargs, quality_gate_provider)
             result = call_ai_terminal_tool(
@@ -154,15 +147,38 @@ def _make_tool_function(
                 "error": str(error),
                 "error_type": type(error).__name__,
             }
+            if (tool_name == "read_output_artifact" and isinstance(error, FileNotFoundError)
+                    and _missing_nested_debug_plan(kwargs["plan_path"])):
+                result["next_action"] = (
+                    "核对是否重复拼接了副本目录。直接复用同一工作区成功的 run_debug_plan 返回的 "
+                    "result.plan_path；缺少路径时先用 validate_debug_plan 确认 plan_path。"
+                    "仅重试 read_output_artifact，不要重跑计划。"
+                )
         if after_tool_call is not None:
             try:
                 after_tool_call(tool_name, kwargs, result)
             except Exception:
                 pass
+        if tool_name == "grep_project_text" and result.get("ok") is True:
+            return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
         return json.dumps(result, ensure_ascii=False, indent=2)
 
     _tool.__name__ = tool_name
     return _tool
+
+
+def _missing_nested_debug_plan(plan_path: str) -> bool:
+    path = path_from_text(plan_path)
+    if path.parts[-3:] != ("injected-plan", "injected-plan", "plan.json"):
+        return False
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        # An inconclusive check must not replace the original artifact error.
+        return False
+    return False
 
 
 def _enforce_run_plan_quality_gate(
@@ -181,13 +197,20 @@ def _enforce_run_plan_quality_gate(
     reviewed_plan_path = str(review.get("latest_plan_quality_review_plan_path") or "")
     if not plan_path:
         raise ValueError("run_plan 缺少 plan_path。")
-    resolved_plan_path = str(resolve_plan_path(plan_path))
+    entry = resolve_plan_path(plan_path)
+    resolved_plan_path = str(entry)
     if reviewed_plan_path and str(resolve_plan_path(reviewed_plan_path)) != resolved_plan_path:
         raise ValueError("最近一次 review_plan_quality 针对的是另一个 plan，不能复用。请对当前 plan 重新复查。")
     expected_signature = str(review.get("latest_plan_quality_review_signature") or "")
     current_signature = compute_plan_signature(plan_path)
     if not expected_signature or expected_signature != current_signature:
         raise ValueError("plan 在最近一次 review_plan_quality 后发生变化，质量复查已失效。请重新调用 review_plan_quality。")
+    overrides = kwargs.get("variable_overrides") or {}
+    missing = [f"第 {item['step']} 步 {item['name']}" for item in required_fill_inputs(load_plan(entry), entry)
+               if item["name"] not in overrides]
+    if missing:
+        raise ValueError("填写缺少输入 " + "、".join(missing) +
+                         "。尚未执行。请按本次授权提供 variable_overrides，或补齐计划变量后重新复查。")
 
 
 def _json_safe_tool_payload(value: Any) -> Any:

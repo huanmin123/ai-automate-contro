@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ai_automate_contro.engine.output_contract import publish_step_output
-from ai_automate_contro.engine.template import render_value
+from ai_automate_contro.engine.step_overrides import render_step_field
 from ai_automate_contro.plans.loader import load_plan
 from ai_automate_contro.plans.validation_rules import ALLOWED_AUTOMATION_TYPES
 from ai_automate_contro.support.paths import is_absolute_path_text, path_from_text
@@ -36,7 +36,7 @@ def action_run_sub_plan(executor: Any, step: dict[str, Any]) -> None:
 
 
 def action_if(executor: Any, step: dict[str, Any]) -> None:
-    rendered_condition = render_value(step.get("condition"), executor.state.variables)
+    rendered_condition = render_step_field(step, "condition", executor.state.variables)
     matched = executor.conditions.evaluate(rendered_condition)
     raw_branch = step.get("then", []) if matched else step.get("else", [])
     executor.state.logger.log("info", "if evaluated", matched=matched)
@@ -44,7 +44,7 @@ def action_if(executor: Any, step: dict[str, Any]) -> None:
 
 
 def action_foreach(executor: Any, step: dict[str, Any]) -> None:
-    items = render_value(step["items"], executor.state.variables)
+    items = render_step_field(step, "items", executor.state.variables)
     loop_var = step.get("item_var", "item")
     index_var = step.get("index_var", "index")
     _ensure_loop_variable_allowed(str(loop_var))
@@ -230,7 +230,7 @@ def _trigger_should_finish(
             return True
     stop_condition = step.get("stop_condition")
     if stop_condition is not None:
-        rendered_condition = render_value(stop_condition, executor.state.variables)
+        rendered_condition = render_step_field(step, "stop_condition", executor.state.variables)
         if executor.conditions.evaluate(rendered_condition):
             runtime["finish_reason"] = "stop_condition"
             return True
@@ -283,10 +283,10 @@ def _trigger_status(runtime: dict[str, Any]) -> dict[str, Any]:
 
 def _render_trigger_definition(executor: Any, step: dict[str, Any]) -> dict[str, Any]:
     rendered: dict[str, Any] = {}
-    for key, value in step.items():
+    for key in step:
         if key in {"steps", "stop_condition"}:
             continue
-        rendered[key] = render_value(value, executor.state.variables)
+        rendered[key] = render_step_field(step, key, executor.state.variables)
     return rendered
 
 

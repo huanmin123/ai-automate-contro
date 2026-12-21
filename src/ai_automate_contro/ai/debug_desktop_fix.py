@@ -42,9 +42,11 @@ def build_desktop_debug_fix_proposals(
     user_hint: str,
 ) -> list[dict[str, Any]]:
     plan_context = dict_get(analysis, "plan_context")
+    failure = dict_get(analysis, "failed_step")
+    run_step = safe_int(dict_get(failure, "step"))
     step_number = safe_int(dict_get(plan_context, "step_number"))
     if step_number is None:
-        step_number = safe_int(dict_get(dict_get(analysis, "failed_step"), "step"))
+        step_number = safe_int(dict_get(failure, "top_level_step")) or run_step
     if step_number is None:
         return []
     zero_based_index = step_number - 1
@@ -56,7 +58,9 @@ def build_desktop_debug_fix_proposals(
     if not isinstance(failed_step, dict):
         return []
 
-    diagnostics = _diagnostics_for_step(analysis, step_number=step_number, action=str(failed_step.get("action", "")))
+    diagnostics = _diagnostics_for_step(
+        analysis, step_number=run_step or step_number, action=str(failed_step.get("action", ""))
+    )
     proposals: list[dict[str, Any]] = []
     for diagnostic in diagnostics:
         proposals.extend(

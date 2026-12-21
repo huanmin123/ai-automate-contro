@@ -1,0 +1,18 @@
+{
+  "name": "分页订单导出",
+  "automation_type": "browser",
+  "steps": [
+    {"action": "open_browser", "name": "main", "headed": false, "use_profile": false},
+    {"action": "navigate", "browser": "main", "type": "goto", "url": "{{resources_file_url}}/orders.html"},
+    {
+      "action": "extract",
+      "type": "paged_table",
+      "browser": "main",
+      "headers": ["订单号", "城市"],
+      "next_selector": "#next",
+      "expected_rows": 3,
+      "output": {"as": "orders"}
+    },
+    {"action": "write", "type": "json", "path": "orders.json", "value": "{{orders}}"}
+  ]
+}

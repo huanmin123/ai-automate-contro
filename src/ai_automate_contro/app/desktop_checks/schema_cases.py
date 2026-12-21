@@ -115,6 +115,33 @@ def _schema_case_definitions() -> list[dict[str, Any]]:
                 ],
             },
         },
+        *[
+            {
+                "name": f"desktop-platform-overrides-rejects-{name}",
+                "expected_message": f".platform_overrides.windows{message}",
+                "plan": {
+                    "automation_type": "desktop",
+                    "steps": [
+                        {"action": "open_desktop", "name": "desktop"},
+                        {
+                            "action": "desktop_input",
+                            "desktop": "desktop",
+                            "type": "hotkey",
+                            "keys": ["primary", "f"],
+                            "platform_overrides": {"windows": override},
+                        },
+                    ],
+                },
+            }
+            for name, override, message in (
+                ("string", {"keys": "enter"}, ": keys 必须是非空字符串数组"),
+                ("null", {"keys": None}, ": keys 必须是非空字符串数组"),
+                ("blank", {"keys": ["ctrl", " "]}, ".keys[1]: keys 每一项必须是非空字符串"),
+                ("type", {"type": []}, ": desktop_input.type 必须是非空字符串"),
+                ("method", {"method": []}, ": method 不支持的取值"),
+                ("click", {"type": "click"}, ": desktop_input.click 需要 target 或 x/y"),
+            )
+        ],
         {
             "name": "desktop-platform-overrides-rejects-action-switch",
             "expected_message": "platform_overrides 不允许切换 action",

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ai_automate_contro.plans.browser_guards import check_challenge_options, check_download_options
 from ai_automate_contro.plans.validation_browser_fields import (
     _validate_assert_fields,
     _validate_element_fields,
@@ -75,7 +76,18 @@ def validate_optional_field_values(
     if action == "network":
         _validate_network_fields(step, step_type, location, issues)
         return
+    if action == "detect_challenge":
+        try:
+            check_challenge_options(step, rendered=False)
+        except ValueError as exc:
+            issues.append(ValidationIssue(location, str(exc)))
+        return
     if action == "event":
+        if step_type == "download":
+            try:
+                check_download_options(step, rendered=False)
+            except ValueError as exc:
+                issues.append(ValidationIssue(location, str(exc)))
         if step_type in {"request", "response"}:
             _validate_enum(step, "body_type", {"text", "json", "body"}, location, issues)
             _validate_bool(step, "include_headers", location, issues)
@@ -188,7 +200,7 @@ def _validate_browser_input_fields(
     _validate_bool(step, "fallback_to_mouse", location, issues)
 
     raw_device = step.get("device")
-    if raw_device not in (None, "") and raw_device not in {"keyboard", "mouse", "scroll"}:
+    if raw_device not in (None, "") and raw_device not in ("keyboard", "mouse", "scroll"):
         return
     device = raw_device or _infer_browser_input_device(step_type)
     if device == "keyboard" and step_type not in {"press", "type", "down", "up"}:

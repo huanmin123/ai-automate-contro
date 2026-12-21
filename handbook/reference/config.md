@@ -42,7 +42,7 @@
 
 ## post_run_inspection
 
-控制 plan 正常执行完步骤后是否保留浏览器给用户检查。
+控制浏览器步骤通过后、清理会话前的人工检查。默认关闭。
 
 ```json
 {
@@ -55,10 +55,12 @@
 
 字段：
 
-- `enabled`: 布尔值。为 `true` 时，正常执行完毕且仍有浏览器会话打开，会先等待用户确认，再关闭浏览器并写出最终结果。
+- `enabled` 为 `true` 且步骤通过、仍有浏览器会话时，执行器调用入口提供的确认处理器。确认通过后继续收尾，拒绝则运行失败。没有处理器时记录警告并继续清理，不会等待。
 - `prompt`: 字符串。可选，等待用户确认时显示的提示文案；无 AI 命令行运行时只接受 `y` 或 `n`。
 
-失败运行不会触发检查等待，会直接清理浏览器资源。
+需要查看窗口时，在 `open_browser` 中设置 `headed: true`，从支持交互确认的入口运行。无界面模式同样可能等待确认，但看不到窗口。无人值守时不要依赖人工确认，脚本模式 `ai ask` 等待超时会停止。
+
+步骤失败或已关闭所有会话时跳过人工检查。若运行仍通过且调用方提供了浏览器观察回调，执行器会在清理前调用它。提前关闭的会话无法再供观察。
 
 ## failure_capture
 
@@ -207,122 +209,32 @@ step 上显式字段优先级高于 profile。
 {
   "ai_services": {
     "default": {
-      "protocol": "openai_chat_completions",
+      "provider": "openai-compatible",
+      "api": "chat_completions",
       "base_url": "https://your-openai-compatible-endpoint/v1",
       "model": "your-model",
       "api_key_env": "OPENAI_API_KEY",
+      "stream": true,
       "timeout_seconds": 90,
-      "max_output_tokens": 2048,
+      "strict_schema": true,
       "response_format": "json_schema"
     }
   }
 }
 ```
 
-`protocol` 是规范协议字段，省略时默认为 `openai_chat_completions`。同一个配置集合可以注册多个服务；专项 `ai` action 通过 `service` 选择服务，AI 终端使用 `ai_services.default`。服务配置按集合级和 plan 局部 `config.json` 合并，局部同名字段覆盖集合级字段。
+配置可以直接写 `api_key`，也可以通过 `api_key_env` 读取环境变量。
 
-| `protocol` | 上游协议 | `base_url` 的常见官方根地址 | 适合场景 |
-| --- | --- | --- | --- |
-| `openai_chat_completions` | OpenAI Chat Completions | `https://api.openai.com/v1` | 默认值；OpenAI-compatible 网关通常优先使用此协议 |
-| `openai_responses` | OpenAI Responses API | `https://api.openai.com/v1` | 使用 Responses 专有能力或模型时 |
-| `anthropic_messages` | Anthropic Messages API | `https://api.anthropic.com` | Claude 原生服务或兼容服务 |
-| `google_generate_content` | Google Gemini GenerateContent API | `https://generativelanguage.googleapis.com` | Gemini 原生服务或兼容服务 |
+浏览器表单输入预检发现缺口时，`review_plan_quality` 返回 `required_fill_inputs`。普通 AI 终端的 `run_plan` 可按本次授权用 `variable_overrides` 补齐，缺键时在派发前停止。独立验收禁止临时覆盖，须先准备自足计划。浏览器验收应核对目标网址、页面和期望内容，Windows 桌面验收应核对目标窗口、进程和控件。仅提交已授权的计划，保留目标页面或窗口到运行结束。以整轮验收裁决为准，单次工具成功和模型自述都不能证明验收通过。
 
-`base_url` 必须与所选协议匹配。OpenAI 的 URL 通常包含 `/v1`，Anthropic 根地址不包含 `/v1`，Gemini 客户端会自行追加 API 版本和 `models/...:generateContent` 路径。不要把 Chat Completions 的网关地址填给 Anthropic、Gemini 或 Responses，项目不会试探、转换或自动降级。
+AI 终端工作计划随当前线程保存，可用 `/plan` 查看。一次模型回复只提交一次完整计划，空列表清空。更新失败时保留上次计划。
 
-### 参数参考
+对单一工具操作，可在当前工作计划步骤中填写 `complete_on` 对象，例如 `{"tool":"validate_plan","plan_path":"plans/demo/plan.json"}`。仅支持 `validate_plan`、`review_plan_quality` 和 `run_plan`，只有在创建或替换工作计划的同一线程、同一轮中，当前进行中的步骤匹配本批唯一调用、绑定路径与请求和结果指向同一计划且操作明确成功时，才会自动推进。业务验收和人工确认应单列，不能自动完成。
 
-下表是 `ai_services.<服务名>` 的完整参数参考。统一字段的名字相同，不表示所有协议均支持；未填写的可选字段不会发送给上游，`anthropic_messages` 的 `max_tokens` 例外，见 `max_output_tokens`。
+每个服务的模型能力只设置 `context_window_tokens`（默认 128000）、`max_output_tokens`（默认 4096）和可选 `reasoning_effort`（none、minimal、low、medium、high、xhigh）。前两项为正整数，最大输出须小于窗口，同时用于预留和实际请求。思考级别省略时不发送，显式设置时应用不再补默认温度。显式温度仍交给 SDK，部分模型的 SDK 会调整温度。请按服务支持的参数填写。旧的输出预留和图片估算键不再生效。热态 `/status` 展示三项设置和最近一次主请求的窗口估算。
 
-| 字段 | 类型与默认值 | 用途 | 注意事项 |
-| --- | --- | --- | --- |
-| `protocol` | 字符串；默认 `openai_chat_completions` | 选择请求和响应协议。 | 新配置只使用该字段。选择后固定使用该协议，失败时不切换供应商。 |
-| `model` | 非空字符串；必填 | 上游模型 ID。 | 模型能力不是协议能力的一部分；例如某个 reasoning 档位、JSON Schema 或采样参数是否可用，最终由模型决定。 |
-| `api_key` | 非空字符串；可选 | 直接提供服务密钥。 | 有值时优先于 `api_key_env`。适合本地临时调试；提交配置前自行决定是否保留。 |
-| `api_key_env` | 非空字符串；可选 | 指定承载密钥的环境变量名。 | 仅当没有 `api_key` 时读取。变量缺失或为空会在本地报错，不会发起请求。 |
-| `base_url` | 非空 URL 字符串；可选 | 覆盖供应商 SDK 的服务根地址。 | 用于代理、兼容网关或私有部署；路径格式必须符合上表说明。省略时由各 SDK 使用官方默认地址。 |
-| `timeout_seconds` | 正数；默认 `60` | 单次 HTTP 请求的超时。 | OpenAI/Anthropic 直接使用秒；Gemini 适配器转换为毫秒。它不限制整个 plan 的执行时间。 |
-| `max_retries` | 非负整数；默认由 SDK 决定 | 配置 SDK/LangChain 的传输重试次数。 | `0` 关闭重试；Gemini 适配为总尝试 `1` 次。只处理传输层可重试错误，不会重写提示词、换协议或修复格式错误。 |
-| `stream` | 布尔；默认 `false` | 让专项 `ai` action 使用协议原生流式调用。 | AI 终端始终流式渲染，本字段不改变终端行为。上游模型或网关不支持流式时保留原始错误。 |
-| `temperature` | 数字；默认不发送 | 控制采样随机性，值越低通常越稳定。 | `anthropic_messages` 当前 SDK 不接受，配置会失败。对 reasoning 模型，供应商可能禁止非默认采样值；项目不静默删除，须按模型文档选择或接受上游错误。 |
-| `top_p` | 数字；默认不发送 | 核采样阈值，通常与 `temperature` 二选一调节。 | `anthropic_messages` 当前 SDK 不接受，配置会失败。reasoning 模型可能另有限制。 |
-| `max_output_tokens` | 正整数；默认不发送 | 限制生成上限。 | 映射为 Chat Completions 的 `max_completion_tokens`、Responses/Gemini 的 `max_output_tokens`、Anthropic 的 `max_tokens`。Anthropic 要求该字段，省略时适配器发送 `4096`。 |
-| `stop` | 非空字符串或非空字符串数组；默认不发送 | 指定生成到达的停止序列。 | 单个字符串会规范化为数组。映射到 Chat 的 `stop`、Anthropic 的 `stop_sequences`、Gemini 的 `stop_sequences`；`openai_responses` 不支持，配置会失败。 |
-| `reasoning_effort` | 字符串；默认不发送 | 请求模型使用指定的思考强度。 | 这是跨协议的有限抽象，详见“思考级别”。不是完整的模型推理/预算设置。 |
-| `response_format` | `json_schema`、`json_object` 或 `plain`；默认 `json_schema` | 控制专项 AI 的上游输出格式约束。 | 专项 AI 无论取值如何都会解析 JSON 并做本地 schema 校验；`plain` 仅表示不向上游发送格式约束，不表示 action 可以返回任意文本。AI 终端不使用此字段。 |
-| `strict_schema` | 布尔；默认 `true` | OpenAI JSON Schema 请求的 strict 标记。 | 仅在 `response_format=json_schema` 时对 OpenAI 两种协议发送。Anthropic/Gemini 不接收该字段，但四协议的专项 AI 返回值都会经过本地 schema 校验。 |
-| `provider` | 字符串；兼容校验字段 | 可选地声明服务提供方。 | 新配置不需要填写，`protocol` 已足够。填写时只校验组合是否合法：OpenAI 协议为 `openai`/`openai-compatible`，Anthropic 为 `anthropic`，Gemini 为 `google`/`gemini`。它不改变实际客户端。 |
-| `api` | 字符串；旧配置兼容字段 | 兼容旧的 `chat_completions`/`responses`。 | 新配置不要使用；请迁移为 `protocol: openai_chat_completions` 或 `protocol: openai_responses`。同时写入时以 `protocol` 为准。 |
+AI 终端按当前任务选择工具组，默认提供核心工具、计划和执行工具。选组成功后从下一次请求生效，按当次实际工具列表估算上下文。切换工具组不会执行计划或批准补丁。
 
-### 思考级别
+历史工具结果带 `_folded` 时，用 `read_compression_archive` 传入其中的 `arguments` 读取原始 JSON 字符串。压缩恢复记录中的超长用户文本和补丁结果也可按 `arguments` 分页读取。模式为 `tool_result`，`result_id` 标识当前线程中的原文。终端自动注入线程，CLI 需要指定 `thread_id`。按 Unicode 码点从 `offset=0` 开始，`limit` 默认 2048，范围 1 到 4096。按 `next_offset` 继续并顺序拼接 `text`，末页为 null。起点等于 `total_chars` 时返回空页，超出时报错。不要重复执行原操作来补齐内容。
 
-`reasoning_effort` 只在填写时发送，未填写即保持供应商或模型默认值。允许值和实际映射如下：
-
-| 协议 | 可配置值 | 上游字段 | 重要限制 |
-| --- | --- | --- | --- |
-| `openai_chat_completions` | `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` | `reasoning_effort` | 值集合来自当前 OpenAI SDK；每个模型并不保证支持所有值。 |
-| `openai_responses` | `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` | `reasoning: {"effort": "..."}` | 不会错误地发送顶层 `reasoning_effort`。模型能力不足时保留上游错误。 |
-| `anthropic_messages` | `low`、`medium`、`high`、`xhigh`、`max` | `output_config.effort` | 不等同于 Anthropic 的 `thinking` / `budget_tokens` extended thinking；当前配置没有暴露预算参数。 |
-| `google_generate_content` | `minimal`、`low`、`medium`、`high` | `thinking_config.thinking_level`，转换为大写 | Gemini 模型是否支持 thinking level 及档位由上游模型决定。 |
-
-不要因为需要“更强思考”就同时填入供应商私有 `thinking`、`budget_tokens` 或网关自定义字段；这些字段不在统一契约中，会被拒绝或不被发送。需要新增此类能力时，应先扩展配置契约、适配器和 mock 上游验证。
-
-### 协议能力矩阵
-
-| 通用字段 | Chat Completions | Responses | Anthropic Messages | Gemini GenerateContent |
-| --- | --- | --- | --- | --- |
-| `temperature` / `top_p` | 支持 | 支持 | 本地拒绝 | 支持 |
-| `max_output_tokens` | `max_completion_tokens` | `max_output_tokens` | `max_tokens`，默认 `4096` | `max_output_tokens` |
-| `stop` | `stop` | 本地拒绝 | `stop_sequences` | `stop_sequences` |
-| `reasoning_effort` | `reasoning_effort` | `reasoning.effort` | `output_config.effort` | `thinking_config.thinking_level` |
-| `response_format=json_schema` | `response_format.json_schema` | `text.format` | `output_config.format` | `response_mime_type` + `response_json_schema` |
-| `response_format=json_object` | `response_format.json_object` | `text.format.json_object` | 空对象 JSON Schema | `application/json` MIME 类型 |
-| `stream=true` | Chat Completion SSE | Responses SSE | Messages SSE | GenerateContent SSE |
-
-JSON Schema 的供应商支持范围不同。`strict_schema` 不能把 Anthropic 或 Gemini 变成 OpenAI strict mode；所有专项 AI 结果仍会在本地进行 JSON 解析和 schema 校验。协议选择固定后不会自动切换、手动重试、改写格式或降级到其他协议。
-
-需要启用思考级别时，在最小配置上只增加 `reasoning_effort`，并先不要同时设置 `temperature` 或 `top_p`：
-
-```json
-{
-  "protocol": "openai_responses",
-  "model": "your-reasoning-model",
-  "api_key_env": "OPENAI_API_KEY",
-  "reasoning_effort": "high"
-}
-```
-
-待模型文档确认支持采样参数后，再单独增加 `temperature` 或 `top_p`。项目不会为了兼容模型而静默删除用户配置。
-
-需要同时注册多个协议时，可以在同一个 `ai_services` 集合中分别配置服务：
-
-```json
-{
-  "ai_services": {
-    "default": {
-      "protocol": "openai_chat_completions",
-      "base_url": "https://api.openai.com/v1",
-      "model": "your-chat-model",
-      "api_key_env": "OPENAI_API_KEY"
-    },
-    "responses": {
-      "protocol": "openai_responses",
-      "base_url": "https://api.openai.com/v1",
-      "model": "your-responses-model",
-      "api_key_env": "OPENAI_API_KEY"
-    },
-    "anthropic": {
-      "protocol": "anthropic_messages",
-      "base_url": "https://api.anthropic.com",
-      "model": "your-anthropic-model",
-      "api_key_env": "ANTHROPIC_API_KEY"
-    },
-    "gemini": {
-      "protocol": "google_generate_content",
-      "base_url": "https://generativelanguage.googleapis.com",
-      "model": "your-gemini-model",
-      "api_key_env": "GEMINI_API_KEY"
-    }
-  }
-}
-```
+终端和专项 AI 不计价、不统计使用量。模型服务返回的原始响应按本地证据约定保存，运行、轮次和工具调用标识用于验收与中断恢复。

@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
 
+from ai_automate_contro.app.agent_run_check import check_agent_run
 from ai_automate_contro.app.errors import UserFacingError
 from ai_automate_contro.app.parser import build_cplan_parser, build_parser
 from ai_automate_contro.client.commands import all_client_commands
@@ -31,6 +32,11 @@ def self_check_cli_boundaries() -> dict[str, Any]:
     cplan_create_dispatch_check = _check_cplan_create_dispatch_and_template_commands()
 
     main_forbidden = {
+        "mcp-browser",
+        "mcp-library",
+        "mcp-explore",
+        "mcp",
+        "agent-run",
         "cplan",
         "plan",
         "list",
@@ -45,6 +51,11 @@ def self_check_cli_boundaries() -> dict[str, Any]:
         "schedule",
     }
     cplan_required = {
+        "mcp-browser",
+        "mcp-library",
+        "mcp-explore",
+        "mcp",
+        "agent-run",
         "install-browser",
         "list",
         "template",
@@ -189,9 +200,12 @@ def self_check_cli_boundaries() -> dict[str, Any]:
         manual_confirm_headed_check,
         debug_patch_delete_check,
         debug_patch_forbidden_check,
+        _check_debug_step_after_loop(),
         output_dir_check,
         trigger_parent_action_check,
         runtime_boundary_check,
+        _check_platform_overrides(),
+        check_agent_run(),
         schedule_management_check,
         cplan_create_dispatch_check,
         cplan_debug_prepare_boundary_check,
@@ -773,6 +787,114 @@ def _check_cplan_trigger_parent_action() -> dict[str, Any]:
     }
 
 
+def _check_platform_overrides() -> dict[str, Any]:
+    from ai_automate_contro.engine.actions import ActionExecutor
+    from ai_automate_contro.engine.executor import execute_plan
+    from ai_automate_contro.plans.validator import validate_plan_file
+    from ai_automate_contro.support.platforms import current_platform_name, platform_override_key
+
+    platform = current_platform_name()
+    other = "macos" if platform == "windows" else "windows"
+    changes = {
+        f" {platform.upper()} ": {
+            "value": {"items": ["{{item.id}}"], "data": {"message": "selected"}, "extra": {"ok": True}}
+        },
+        other: {"value": "{{other_only}}"},
+        "default": {"value": "{{fallback_only}}"},
+    }
+    child = {
+        "action": "variable", "type": "set", "name": "result",
+        "value": {
+            "items": "{{replaced}}",
+            "data": {"message": "{{unused}}", "retained": "{{item.id}}"},
+            "extra": "unused {{missing}}",
+        },
+        "platform_overrides": changes,
+    }
+    plan = {
+        "name": "platform-overrides",
+        "automation_type": "browser",
+        "variables": {
+            "condition": {"type": "equals", "left": 2, "right": 0},
+            "table": {"default": {"items": [{"id": 1}, {"id": 2, "raw": "{{literal}}"}]}},
+        },
+        "steps": [
+            {
+                "action": "foreach", "items": [], "platform_overrides": "{{table}}",
+                "steps": [
+                    {
+                        "action": "if", "condition": "{{condition}}", "then": [child],
+                        "platform_overrides": {"default": {"condition": {"right": "{{item.id}}"}}},
+                    }
+                ],
+            },
+            {"action": "write", "type": "json", "value": "{{result}}", "path": "result.json"},
+        ],
+    }
+    with TemporaryDirectory(prefix="cplan-platform-") as directory:
+        root = Path(directory)
+        path = root / "plans" / "platform" / "plan.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(plan), encoding="utf-8")
+        execute_plan(plan, root, plan_path=path, log_echo=False)
+        result = json.loads((path.parent / "output/json/result.json").read_text(encoding="utf-8"))
+        unchanged = json.loads(path.read_text(encoding="utf-8")) == plan
+        # A different platform can need a local directory that does not exist here.
+        child_path = path.parent / "sub-plans/other-plan.json"
+        child_path.parent.mkdir()
+        command = {"action": "command", "type": "run", "command": "unused", "cwd": "other-only"}
+        child_path.write_text(json.dumps({"steps": [command]}), encoding="utf-8")
+        nested = {"action": "run_sub_plan", "path": "sub-plans/other-plan.json"}
+        plan["steps"][0]["platform_overrides"] = {other: {"steps": [nested]}}
+        path.write_text(json.dumps(plan), encoding="utf-8")
+        inactive = validate_plan_file(path, root)
+        plan["steps"][0]["platform_overrides"] = {"default": {"steps": [nested]}}
+        path.write_text(json.dumps(plan), encoding="utf-8")
+        active = validate_plan_file(path, root)
+    # The parent can override either a trigger field or its selected platform branch.
+    executor = ActionExecutor(SimpleNamespace(variables={
+        "payload": {"left": 1, "right": 0},
+        "table": {"default": {"arg": {"left": 1, "right": 0}}},
+        "parent": {"default": {"trigger": {"platform_overrides": {"default": {"arg": "{{literal}}"}}}}},
+    }))
+
+    def trigger_arg(trigger: dict[str, Any], overrides: Any) -> Any:
+        parent = executor._prepare_step({
+            "action": "dialog", "type": "accept", "browser": "main",
+            "trigger": {"action": "script", "type": "evaluate", "browser": "main", "js": "arg => arg", **trigger},
+            "platform_overrides": overrides,
+        })
+        return executor._prepare_step(parent["trigger"])["arg"]
+
+    direct = {"default": {"trigger": {"arg": {"right": 2}}}}
+    nested_override = {"default": {"trigger": {"platform_overrides": {"default": {"arg": {"right": 2}}}}}}
+    trigger_args = [
+        trigger_arg({"arg": "{{payload}}"}, direct),
+        trigger_arg({"platform_overrides": {"default": {"arg": "{{payload}}"}}}, nested_override),
+        trigger_arg({"platform_overrides": "{{table}}"}, nested_override),
+        trigger_arg({}, "{{parent}}"),
+    ]
+    aliases = {"win32": {}, " Windows ": {}, "WINDOWS": {}}
+    return {
+        "name": "platform_overrides",
+        "passed": (
+            unchanged
+            and result == {"items": [2], "data": {"message": "selected", "retained": 2}, "extra": {"ok": True}}
+            and trigger_args == [{"left": 1, "right": 2}] * 3 + ["{{literal}}"]
+            and platform_override_key(aliases, "win") == " Windows "
+            and platform_override_key({**aliases, "windows": {}}, "win") == "windows"
+            and inactive.ok
+            and any(".platform_overrides.default" in issue.location and "cwd 不存在" in issue.message for issue in active.errors)
+        ),
+        "detail": {
+            "result": result,
+            "trigger_args": trigger_args,
+            "inactive_errors": [issue.format() for issue in inactive.errors],
+            "active_errors": [issue.format() for issue in active.errors],
+        },
+    }
+
+
 def _check_cplan_runtime_validation_and_execution_line_guard() -> dict[str, Any]:
     from ai_automate_contro.engine.executor import execute_plan
     from ai_automate_contro.plans.validator import validate_plan_file
@@ -1188,6 +1310,71 @@ def _check_manual_confirm_requires_visible_browser() -> dict[str, Any]:
             "bound_validation_messages": bound_validation_messages,
         },
     }
+
+
+def _check_debug_step_after_loop() -> dict[str, Any]:
+    from ai_automate_contro.app.cli import _analyze_latest_run_failure_for_cplan, _validate_plan_for_cplan
+    from ai_automate_contro.debug.failure_prepare import prepare_failure_debug_workspace
+    from ai_automate_contro.engine.executor import execute_plan
+    from ai_automate_contro.plans.loader import load_plan
+
+    with TemporaryDirectory(prefix="cplan-debug-step-") as raw_temp_dir:
+        root = Path(raw_temp_dir)
+        path = root / "plans" / "loop" / "plan.json"
+        path.parent.mkdir(parents=True)
+        retry = {
+            "action": "retry",
+            "attempts": 2,
+            "wait_seconds": 0,
+            "steps": [{"action": "variable", "type": "copy", "source": "missing", "target": "value"}],
+        }
+        steps = [
+            {"action": "foreach", "items": [1, 2], "steps": [{"action": "print", "message": "{{item}}"}]},
+            retry,
+            {"action": "print", "message": "next"},
+            dict(retry, attempts=1),
+        ]
+        plan = {"name": "loop", "automation_type": "browser", "steps": steps}
+        path.write_text(json.dumps(plan), encoding="utf-8")
+        try:
+            execute_plan(plan, root, plan_path=path, log_echo=False)
+        except KeyError as error:
+            if "missing" not in str(error):
+                raise
+        prepared = prepare_failure_debug_workspace(
+            root,
+            path,
+            analyze_latest_run_failure=_analyze_latest_run_failure_for_cplan,
+            validate_plan=_validate_plan_for_cplan,
+        )
+        analysis = prepared["analysis"]
+        context = analysis["plan_context"]
+        fallback = _analyze_latest_run_failure_for_cplan(path, event_lines=0)
+        injection = prepared["injection"]
+        injected = load_plan(injection["plan_path"])["steps"]
+        notes = Path(prepared["workspace"]["notes_path"]).read_text(encoding="utf-8")
+        passed = (
+            prepared["ok"]
+            and analysis["failed_step"]["step"] == 4
+            and analysis["failed_step"]["top_level_step"] == 2
+            and context["step_number"] == 2
+            and context["step_index"] == 1
+            and context["failed_step"] == steps[1]
+            and [item["step"] for item in context["nearby_steps"]] == steps[:3]
+            and analysis["failed_step"]["action"] == "retry"
+            and fallback["failed_step"]["step"] == 6
+            and fallback["failed_step"]["action"] == "variable"
+            and fallback["plan_context"] == context
+            and injected == steps[:1] + injection["injected_steps"] + steps[1:]
+            and "before failed step 2" in injected[1]["message"]
+            and "Failed step: `2`" in notes
+            and load_plan(path) == plan
+        )
+        return {
+            "name": "debug_step_after_loop",
+            "passed": passed,
+            "detail": {"failed_step": analysis["failed_step"], "plan_context": context},
+        }
 
 
 def _check_debug_patch_deletion_backup() -> dict[str, Any]:

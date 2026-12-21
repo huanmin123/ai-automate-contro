@@ -4,33 +4,36 @@
 
 检测页面是否进入验证状态，例如验证码、真人验证、多因素认证提示或其他登录阻断页面。
 
-这个组件只负责识别状态并通过 `output.as` 发布结果，不负责绕过真实网站的人机验证。
+组件按页面当前状态判断，结果包含 `matched`、`labels` 和 `matches`。它不会自动登录或绕过验证。
 
 ## 必填字段
 
 - `action`: 固定写成 `detect_challenge`
 - `browser`: 浏览器会话名
 - `output.as`: 发布检测结果的变量名
+- `rules`: 检测规则数组
 
 ## 可选字段
 
 - `page`: 指定页面名
-- `rules`: 检测规则数组，可选。缺省或为空数组时直接输出未命中：`matched` 为 `false`，`labels` 和 `matches` 为空数组
-
-输出结构：`matched`（布尔，是否有任一规则命中）、`labels`（命中规则的 label 数组）、`matches`（命中规则明细数组，每项含 `label`、`type`、`selector`、`text`、`value`，未提供的字段为 `null`）。
+- `on_match` 默认为 `report`。设为 `fail` 时，任一规则命中会先发布并记录结果，再让步骤失败。建议在页面稳定后、提交或下载前检查。放在重试范围外，避免重放前面的操作。若外层捕获异常，须明确处理失败。
 
 ## 规则类型
 
-规则是对象数组，`type` 缺省时按 `selector_visible` 处理；不支持的 `type` 会让步骤直接报错。
+- `selector_visible` 为默认类型，任一匹配元素可见即命中。可用整数 `index` 指定其中一个，0 表示首项，-1 表示末项。
+- `selector_exists`: 元素存在
+- `text_contains`: 指定元素文本包含目标文本
+- `url_contains`: 当前 URL 包含目标文本
 
-| rule.type | 必填字段 | 可选字段 | 判断逻辑 |
-| --- | --- | --- | --- |
-| `selector_visible` | `selector` | `index`（整数，命中多个时取第几个，从 `0` 开始，默认取第一个）、`label` | 元素存在且可见 |
-| `selector_exists` | `selector` | `label` | 元素存在即可，不要求可见 |
-| `text_contains` | `text` | `selector`（默认 `body`）、`label` | 目标元素的文本包含 `text`；选择器无匹配时按未命中处理 |
-| `url_contains` | `value` | `label` | 当前页面 URL 包含 `value` |
+## 登录失效时停止
 
-`label` 是规则的自定义标识，缺省等于 rule 的 `type`，用于在 `labels` 和 `matches` 里区分是哪条规则命中。
+将示例中的登录路径换成站点实际使用的路径。
+
+```json
+{"action":"detect_challenge","browser":"demo","on_match":"fail",
+ "rules":[{"type":"url_contains","value":"/login","label":"login_required"}],
+ "output":{"as":"login_check"}}
+```
 
 ## 示例
 
@@ -38,8 +41,7 @@
 {
   "action": "detect_challenge",
   "browser": "demo",
-  "output": {"as": "challenge"},
-  "rules": [
+  "output": {"as": "challenge"},  "rules": [
     {
       "type": "selector_visible",
       "selector": "#verification-panel",

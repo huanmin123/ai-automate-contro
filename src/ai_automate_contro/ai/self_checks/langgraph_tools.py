@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import shutil
 import json
-import platform
 import tempfile
 import time
 from pathlib import Path
@@ -103,71 +102,6 @@ def self_check_langchain_tools(project_root: str | Path) -> dict[str, Any]:
             name="handler_signatures_match_schema",
             passed=not registry_result.get("schema_signature_mismatches"),
             detail={"mismatches": registry_result.get("schema_signature_mismatches", [])},
-        )
-    )
-
-    local_command_tool = tool_by_name.get("run_local_command")
-    local_command_ok = False
-    local_command_detail: dict[str, Any] = {}
-    if local_command_tool is not None:
-        try:
-            marker = "ai-terminal-local-command"
-            if platform.system() == "Windows":
-                command = (
-                    "$env:AI_TERMINAL_LOCAL_COMMAND_MARKER; "
-                    "[Console]::Error.WriteLine('stderr-line'); "
-                    "Write-Output ('x' * 70000); exit 7"
-                )
-                timeout_command = "Start-Sleep -Milliseconds 200"
-            else:
-                command = (
-                    "printf '%s\\n' \"$AI_TERMINAL_LOCAL_COMMAND_MARKER\"; "
-                    "printf 'stderr-line\\n' >&2; "
-                    "yes x | tr -d '\\n' | head -c 70000; printf '\\n'; exit 7"
-                )
-                timeout_command = "sleep 0.2"
-            raw_result = local_command_tool.invoke(
-                {
-                    "command": command,
-                    "cwd": str(root),
-                    "env": {"AI_TERMINAL_LOCAL_COMMAND_MARKER": marker},
-                }
-            )
-            result = json.loads(raw_result)
-            expected_stdout = marker + "\n" + ("x" * 70000) + "\n"
-            timeout_result = json.loads(
-                local_command_tool.invoke(
-                    {
-                        "command": timeout_command,
-                        "timeout_seconds": 0.01,
-                    }
-                )
-            )
-            local_command_ok = (
-                result.get("ok") is False
-                and result.get("exit_code") == 7
-                and result.get("timed_out") is False
-                and str(result.get("stdout", "")).replace("\r\n", "\n") == expected_stdout
-                and str(result.get("stderr", "")).replace("\r\n", "\n") == "stderr-line\n"
-                and result.get("cwd") == str(root)
-                and result.get("env") == {"AI_TERMINAL_LOCAL_COMMAND_MARKER": marker}
-                and timeout_result.get("ok") is False
-                and timeout_result.get("timed_out") is True
-                and captured_calls[-1]["name"] == "run_local_command"
-            )
-            local_command_detail = {
-                "exit_code": result.get("exit_code"),
-                "stdout_bytes": len(str(result.get("stdout", "")).encode("utf-8")),
-                "stderr": result.get("stderr"),
-                "timeout_error_type": timeout_result.get("error_type"),
-            }
-        except Exception as error:
-            local_command_detail = {"error": str(error)}
-    checks.append(
-        _self_check_result(
-            name="run_local_command_unrestricted_result",
-            passed=local_command_ok,
-            detail=local_command_detail,
         )
     )
 
@@ -701,7 +635,6 @@ def self_check_langchain_tools(project_root: str | Path) -> dict[str, Any]:
                     update_work_plan_tool.invoke(
                         {
                             "summary": "self-check plan",
-                            "operation": "start",
                             "items": [
                                 {"title": "确认目标", "status": "completed"},
                                 {"title": "更新计划", "status": "in_progress"},
@@ -724,31 +657,6 @@ def self_check_langchain_tools(project_root: str | Path) -> dict[str, Any]:
                 )
                 duplicate_active_error = str(duplicate_active_result)
                 duplicate_active_rejected = not bool(duplicate_active_result.get("ok")) and "最多只能有一个" in duplicate_active_error
-                gated_start_error = ""
-                gated_start_rejected = False
-                gated_tools = build_langchain_tools(
-                    root,
-                    latest_user_approved=lambda: False,
-                    work_plan_state_provider=lambda: {
-                        "id": "work-plan-gated",
-                        "lifecycle": "active",
-                        "summary": "自检活动计划",
-                        "items": [{"title": "继续当前计划", "status": "in_progress"}],
-                    },
-                )
-                gated_plan_tool = next((tool for tool in gated_tools if tool.name == "update_work_plan"), None)
-                if gated_plan_tool is not None:
-                    gated_result = json.loads(
-                        gated_plan_tool.invoke(
-                            {
-                                "summary": "重复开始",
-                                "operation": "start",
-                                "items": [{"title": "另一份计划", "status": "pending"}],
-                            }
-                        )
-                    )
-                    gated_start_error = str(gated_result)
-                    gated_start_rejected = not bool(gated_result.get("ok")) and "仍在进行中" in gated_start_error
                 work_plan_tool_ok = (
                     bool(plan_result.get("ok"))
                     and plan_result.get("total") == 3
@@ -756,14 +664,12 @@ def self_check_langchain_tools(project_root: str | Path) -> dict[str, Any]:
                     and plan_result.get("active") == "更新计划"
                     and captured_calls[-2]["name"] == "update_work_plan"
                     and duplicate_active_rejected
-                    and gated_start_rejected
                 )
                 work_plan_tool_detail = {
                     "total": plan_result.get("total"),
                     "completed": plan_result.get("completed"),
                     "active": plan_result.get("active"),
                     "duplicate_active_error": duplicate_active_error,
-                    "gated_start_error": gated_start_error,
                 }
             except Exception as error:
                 work_plan_tool_error = str(error)
@@ -2110,6 +2016,8 @@ def self_check_langchain_tools(project_root: str | Path) -> dict[str, Any]:
         )
     )
 
+    checks.append(_check_debug_proposal_step_numbers())
+
     protected_tool = tool_by_name.get("apply_debug_patch_after_approval")
     protected_rejected = False
     protected_error = ""
@@ -2135,6 +2043,54 @@ def self_check_langchain_tools(project_root: str | Path) -> dict[str, Any]:
         "captured_calls": captured_calls,
         "checks": checks,
     }
+
+
+def _check_debug_proposal_step_numbers() -> dict[str, Any]:
+    from ai_automate_contro.ai.debug_fix import build_debug_fix_proposals
+    from ai_automate_contro.debug.run_failure_analysis import read_plan_step_context
+
+    failure = {"step": 4, "top_level_step": 2}
+    with tempfile.TemporaryDirectory(prefix="ai-tools-debug-step-") as directory:
+        path = Path(directory) / "plan.json"
+        loop = {"action": "foreach", "items": [1, 2], "steps": [{"action": "print", "message": "{{item}}"}]}
+        wait = {"action": "wait", "type": "selector", "selector": "#old"}
+        path.write_text(json.dumps({"steps": [loop, wait, wait, dict(wait, selector="#other")]}), encoding="utf-8")
+        browser = build_debug_fix_proposals(
+            {
+                "failed_step": failure,
+                "plan_context": read_plan_step_context(path, failure),
+                "dom_summaries": [{"elements": [{"tag": "button", "selector_hint": "#save"}]}],
+            },
+            path,
+            user_hint="save",
+        )
+        window = {"action": "desktop_window", "type": "focus", "title_contains": "old"}
+        path.write_text(json.dumps({"steps": [loop, window]}), encoding="utf-8")
+        desktop = build_debug_fix_proposals(
+            {
+                "failed_step": failure,
+                "plan_context": read_plan_step_context(path, failure),
+                "desktop_diagnostics": [
+                    {
+                        "step": number,
+                        "window": {"query": {"title_contains": "old"}, "near_matches": [{"window": {"title": title}}]},
+                    }
+                    for number, title in [(2, "wrong"), (4, "correct")]
+                ],
+            },
+            path,
+            user_hint="",
+        )
+    return _self_check_result(
+        name="debug_proposal_step_numbers",
+        passed=(
+            len(browser) == 1
+            and browser[0]["operation"] == {"op": "replace", "path": ["steps", 1, "selector"], "value": "#save"}
+            and len(desktop) == 1
+            and desktop[0]["operation"] == {"op": "replace", "path": ["steps", 1, "title_contains"], "value": "correct"}
+        ),
+        detail={"browser": browser, "desktop": desktop},
+    )
 
 
 def _self_check_plan_root(project_root: Path) -> Path:

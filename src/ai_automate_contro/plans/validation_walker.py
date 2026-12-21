@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from ai_automate_contro.engine.actions import SUPPORTED_ACTIONS
 from ai_automate_contro.engine.output_contract import validate_output_contract_spec
+from ai_automate_contro.engine.step_overrides import merge_platform_override
 from ai_automate_contro.plans.validation_field_helpers import _is_template
 from ai_automate_contro.plans.validation_fields import (
     validate_type_field,
@@ -15,11 +17,16 @@ from ai_automate_contro.plans.validation_models import ValidationIssue
 from ai_automate_contro.plans.validation_paths import is_relative_to, validate_output_path
 from ai_automate_contro.plans.validation_rules import (
     ACTIONS_BY_AUTOMATION_TYPE,
+    ACTION_TYPES,
     ALLOWED_AUTOMATION_TYPES,
     OUTPUT_ACTION_CATEGORIES,
     REQUIRED_FIELDS,
 )
-from ai_automate_contro.support.platforms import PLATFORM_OVERRIDE_ALIASES
+from ai_automate_contro.support.platforms import (
+    PLATFORM_OVERRIDE_ALIASES,
+    current_platform_name,
+    platform_override_key,
+)
 from ai_automate_contro.support.paths import is_absolute_path_text, path_from_text
 
 
@@ -69,6 +76,7 @@ def validate_plan_document(
     issues: list[ValidationIssue],
     stack: list[Path],
     automation_type: str | None = None,
+    check_local_paths: bool = True,
 ) -> None:
     resolved_document_path = document_path.resolve()
     if resolved_document_path in stack:
@@ -111,6 +119,7 @@ def validate_plan_document(
             issues=issues,
             stack=next_stack,
             automation_type=current_automation_type,
+            check_local_paths=check_local_paths,
         )
     if current_automation_type == "browser":
         validate_manual_confirm_visible_browser_flow(
@@ -177,6 +186,8 @@ def validate_step(
     issues: list[ValidationIssue],
     stack: list[Path],
     automation_type: str | None,
+    check_local_paths: bool = True,
+    changed_fields: set[str] | None = None,
 ) -> None:
     if not isinstance(step, dict):
         issues.append(ValidationIssue(location, "step 必须是 JSON 对象"))
@@ -196,10 +207,33 @@ def validate_step(
             issues.append(ValidationIssue(location, f"缺少必填字段：{field}"))
 
     validate_type_field(step, action, location, issues)
+    if action in ACTION_TYPES and isinstance(step.get("type"), (list, dict)):
+        return
     validate_step_output_contract(step, location, issues)
     validate_step_output_publication(step, action, location, issues)
-    validate_step_platform_overrides(step, action, location, issues)
-    validate_action_specific_fields(step, action, location, package_root, issues, stack, automation_type)
+    # Inherited child steps were already checked on the base step.
+    validate_action_specific_fields(
+        step, action, location, package_root, issues, stack, automation_type, check_local_paths,
+        child_fields=set(step) if changed_fields is None else changed_fields,
+    )
+
+    for override_location, merged, fields, active in _platform_variants(step, location, issues):
+        variant_issues: list[ValidationIssue] = []
+        validate_step(
+            merged,
+            location=override_location,
+            package_root=package_root,
+            issues=variant_issues,
+            stack=stack,
+            automation_type=automation_type,
+            check_local_paths=check_local_paths and active,
+            changed_fields=fields,
+        )
+        for issue in variant_issues:
+            # A referenced sub-plan has its own path. Keep the originating platform visible.
+            if not issue.location.startswith(override_location):
+                issue = ValidationIssue(f"{override_location} -> {issue.location}", issue.message)
+            issues.append(issue)
 
 
 def validate_action_partition(
@@ -243,12 +277,11 @@ def validate_step_output_publication(
         issues.append(ValidationIssue(location, f"{action} 必须使用 output 发布结果。"))
 
 
-def validate_step_platform_overrides(
+def _platform_variants(
     step: dict[str, Any],
-    action: str,
     location: str,
     issues: list[ValidationIssue],
-) -> None:
+) -> Iterator[tuple[str, dict[str, Any], set[str], bool]]:
     if "platform_overrides" not in step:
         return
     overrides = step.get("platform_overrides")
@@ -257,6 +290,7 @@ def validate_step_platform_overrides(
     if not isinstance(overrides, dict):
         issues.append(ValidationIssue(location, "platform_overrides 必须是对象"))
         return
+    active_key = platform_override_key(overrides, current_platform_name())
     for raw_platform, override in overrides.items():
         override_location = f"{location}.platform_overrides.{raw_platform}"
         platform_key = str(raw_platform or "").strip().lower()
@@ -273,9 +307,12 @@ def validate_step_platform_overrides(
         if not isinstance(override, dict):
             issues.append(ValidationIssue(override_location, "platform_overrides 的平台覆盖值必须是对象"))
             continue
-        override_action = override.get("action")
-        if override_action not in (None, action):
-            issues.append(ValidationIssue(override_location, "platform_overrides 不允许切换 action，只能覆盖同一 action 的参数"))
+        try:
+            merged = merge_platform_override(step, override)
+        except ValueError as error:
+            issues.append(ValidationIssue(override_location, str(error)))
+            continue
+        yield override_location, merged, set(override), raw_platform == active_key
 
 
 def _step_can_publish_output(step: dict[str, Any], action: str) -> bool:
@@ -301,22 +338,29 @@ def validate_action_specific_fields(
     issues: list[ValidationIssue],
     stack: list[Path],
     automation_type: str | None,
+    check_local_paths: bool,
+    child_fields: set[str],
 ) -> None:
     if action == "run_sub_plan":
-        validate_sub_plan(step.get("path"), location, package_root, issues, stack, automation_type)
+        if "path" in child_fields:
+            validate_sub_plan(step.get("path"), location, package_root, issues, stack, automation_type, check_local_paths)
         return
 
     if action == "variable":
         validate_variable_targets(step, location, issues)
 
     if action in {"if", "foreach", "retry"}:
-        validate_control_flow(step, action, location, package_root, issues, stack, automation_type)
+        validate_control_flow(
+            step, action, location, package_root, issues, stack, automation_type, check_local_paths, child_fields
+        )
         return
 
     if action == "trigger":
-        validate_trigger_action(step, location, package_root, issues, stack, automation_type)
+        validate_trigger_action(
+            step, location, package_root, issues, stack, automation_type, check_local_paths, child_fields
+        )
 
-    if "trigger" in step:
+    if "trigger" in child_fields:
         validate_step(
             step["trigger"],
             location=f"{location}.trigger",
@@ -324,6 +368,7 @@ def validate_action_specific_fields(
             issues=issues,
             stack=stack,
             automation_type=automation_type,
+            check_local_paths=check_local_paths,
         )
 
     if action == "open_browser":
@@ -434,6 +479,7 @@ def validate_action_specific_fields(
             package_root,
             issues,
             step=step,
+            must_exist=check_local_paths,
         )
         multipart = step.get("multipart")
         if isinstance(multipart, dict):
@@ -447,6 +493,7 @@ def validate_action_specific_fields(
                             package_root,
                             issues,
                             step=step,
+                            must_exist=check_local_paths,
                         )
 
     if action == "sql":
@@ -459,6 +506,7 @@ def validate_action_specific_fields(
             package_root,
             issues,
             step=step,
+            must_exist=check_local_paths,
         )
 
     if action == "redis":
@@ -479,8 +527,11 @@ def validate_action_specific_fields(
             package_root,
             issues,
             step=step,
+            must_exist=check_local_paths,
         )
-        validate_package_cwd(step.get("cwd"), f"{location}.cwd", package_root, issues, step=step)
+        validate_package_cwd(
+            step.get("cwd"), f"{location}.cwd", package_root, issues, step=step, must_exist=check_local_paths
+        )
 
     if action == "desktop_vision" and step.get("type") == "locate_image":
         validate_package_input_path(
@@ -576,6 +627,7 @@ def validate_package_cwd(
     issues: list[ValidationIssue],
     *,
     step: dict[str, Any] | None = None,
+    must_exist: bool = True,
 ) -> None:
     if raw_path in (None, ""):
         return
@@ -590,7 +642,7 @@ def validate_package_cwd(
         resolved_path = path_from_text(raw_path).resolve()
     else:
         resolved_path = (package_root / path_from_text(raw_path)).resolve()
-    if not resolved_path.exists() or not resolved_path.is_dir():
+    if must_exist and (not resolved_path.exists() or not resolved_path.is_dir()):
         issues.append(ValidationIssue(location, f"cwd 不存在：{raw_path}"))
 
 
@@ -602,9 +654,13 @@ def validate_control_flow(
     issues: list[ValidationIssue],
     stack: list[Path],
     automation_type: str | None,
+    check_local_paths: bool,
+    child_fields: set[str],
 ) -> None:
     if action == "if":
         for branch in ("then", "else"):
+            if branch not in child_fields:
+                continue
             value = step.get(branch, [])
             if not isinstance(value, list):
                 issues.append(ValidationIssue(location, f"{branch} 必须是数组"))
@@ -617,6 +673,7 @@ def validate_control_flow(
                     issues=issues,
                     stack=stack,
                     automation_type=automation_type,
+                    check_local_paths=check_local_paths,
                 )
         return
 
@@ -628,6 +685,8 @@ def validate_control_flow(
     if not isinstance(child_steps, list):
         issues.append(ValidationIssue(location, "steps 必须是数组"))
         return
+    if "steps" not in child_fields:
+        return
     for index, child_step in enumerate(child_steps):
         validate_step(
             child_step,
@@ -636,6 +695,7 @@ def validate_control_flow(
             issues=issues,
             stack=stack,
             automation_type=automation_type,
+            check_local_paths=check_local_paths,
         )
 
 
@@ -676,6 +736,8 @@ def validate_trigger_action(
     issues: list[ValidationIssue],
     stack: list[Path],
     automation_type: str | None,
+    check_local_paths: bool,
+    child_fields: set[str],
 ) -> None:
     if "name" in step and not _is_template(step.get("name")):
         name = step.get("name")
@@ -693,10 +755,10 @@ def validate_trigger_action(
     if not _has_trigger_bound(step) and not bool(step.get("allow_infinite", False)):
         issues.append(ValidationIssue(location, "无限 trigger 必须显式设置 allow_infinite=true，或提供 max_runs/duration_seconds"))
     overlap = step.get("overlap", "skip")
-    if not _is_template(overlap) and overlap not in {"skip", "queue", "fail"}:
+    if not _is_template(overlap) and overlap not in ("skip", "queue", "fail"):
         issues.append(ValidationIssue(location, "trigger.overlap 只能是 skip、queue 或 fail"))
     on_error = step.get("on_error", "fail_plan")
-    if not _is_template(on_error) and on_error not in {"fail_plan", "stop_trigger"}:
+    if not _is_template(on_error) and on_error not in ("fail_plan", "stop_trigger"):
         issues.append(ValidationIssue(location, "trigger.on_error 只能是 fail_plan 或 stop_trigger"))
 
     has_steps_field = "steps" in step and step.get("steps") is not None
@@ -706,7 +768,7 @@ def validate_trigger_action(
         issues.append(ValidationIssue(location, "trigger.steps 和 trigger.path 只能提供一种"))
     if not has_steps and not has_path:
         issues.append(ValidationIssue(location, "trigger 需要 steps 或 path 作为周期执行体"))
-    if "steps" in step:
+    if "steps" in child_fields:
         child_steps = step.get("steps")
         if not isinstance(child_steps, list):
             issues.append(ValidationIssue(location, "trigger.steps 必须是数组"))
@@ -719,9 +781,10 @@ def validate_trigger_action(
                     issues=issues,
                     stack=stack,
                     automation_type=automation_type,
+                    check_local_paths=check_local_paths,
                 )
-    if has_path:
-        validate_sub_plan(step.get("path"), f"{location}.path", package_root, issues, stack, automation_type)
+    if has_path and "path" in child_fields:
+        validate_sub_plan(step.get("path"), f"{location}.path", package_root, issues, stack, automation_type, check_local_paths)
 
 
 def _has_trigger_bound(trigger: dict[str, Any]) -> bool:
@@ -761,6 +824,7 @@ def validate_sub_plan(
     issues: list[ValidationIssue],
     stack: list[Path],
     automation_type: str | None,
+    check_local_paths: bool = True,
 ) -> None:
     if not isinstance(raw_path, str) or not raw_path:
         issues.append(ValidationIssue(location, "run_sub_plan.path 必须是非空字符串"))
@@ -804,6 +868,7 @@ def validate_sub_plan(
         issues=issues,
         stack=stack,
         automation_type=automation_type,
+        check_local_paths=check_local_paths,
     )
 
 

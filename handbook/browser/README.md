@@ -49,7 +49,7 @@
 - `networkidle` 只适合无长轮询、无持续埋点、无 WebSocket/SSE 的页面。后台系统、聊天页、实时看板、广告/埋点多的页面，优先等目标 selector、URL、文本、接口响应或 JS 状态。
 - 下载、文件选择器、popup、请求和响应必须用 `event` 的 `trigger` 包起来，让等待先挂上再执行点击。不要先 `element click` 再单独等下载或响应，事件可能已经错过。
 - 登录态复用优先用 `open_browser use_profile=true`，同一个 plan 包只保留一套 `profiles/browser/`。批量任务尽量复用同一个浏览器会话和页面，避免每条数据都重新打开浏览器、登录和关闭。
-- 数据提取优先用确定性 action：`extract table/all_texts/text/value/attribute`，必要时配合 `script evaluate` 读页面状态或应用 store。页面已有结构化数据时，不要把整页文本交给 `ai` action 重新猜。
+- 已知总行数、表头和下一页控件时，使用 [extract.paged_table](../actions/browser/data/extract.md#分页表格导出)。数据提取优先用确定性 action：`extract table/all_texts/text/value/attribute`，必要时配合 `script evaluate` 读页面状态或应用 store。页面已有结构化数据时，不要把整页文本交给 `ai` action 重新猜。
 - 普通流程不隐式截图、不开 trace screenshot、不过度保存 HTML。需要排查时显式使用 `capture`、`event start/stop`、`trace` 或失败采集配置；默认流程保持轻量。
 - 优化前先看 `output/<run>/events.jsonl` 或 `run.log`，按 step 计算耗时。慢点通常在打开浏览器、首次导航、登录人工交接、条件等待超时边缘、接口响应、下载或大表提取；先定位瓶颈再改等待或 selector。
 - 对外可复用 plan 每个 step 写中文 `description`，让运行日志能直接显示“这一步为什么存在”和“慢在哪个业务动作”。

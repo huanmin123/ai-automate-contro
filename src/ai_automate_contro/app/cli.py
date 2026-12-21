@@ -12,18 +12,8 @@ from ai_automate_contro.app.command_helpers import (
     print_validation_result,
     run_plan,
 )
-from ai_automate_contro.app.errors import format_error_for_terminal, print_cli_error
+from ai_automate_contro.app.errors import UserFacingError, format_error_for_terminal, print_cli_error
 from ai_automate_contro.app.parser import build_cplan_parser, build_parser
-from ai_automate_contro.debug.failure_prepare import (
-    CPLAN_DEBUG_NEXT_ACTIONS,
-    prepare_failure_debug_workspace,
-)
-from ai_automate_contro.debug.workspace import (
-    apply_debug_patch,
-    create_debug_workspace,
-    generate_debug_patch,
-    inject_debug_steps,
-)
 from ai_automate_contro.plans.packages import (
     create_plan_package,
     find_latest_run_output,
@@ -34,7 +24,6 @@ from ai_automate_contro.plans.templates import (
     list_plan_templates,
     parse_template_param_pairs,
 )
-from ai_automate_contro.plans.validator import validate_plan_file
 from ai_automate_contro.support.paths import path_from_text
 
 
@@ -49,9 +38,37 @@ def run_cli(project_root: Path, argv: list[str] | None = None) -> int:
         return print_cli_error(error, project_root=project_root, surface=_cli_error_surface(argv))
 
 
+def _run_recovery(project_root: Path, args) -> int:
+    try:
+        from ai_automate_contro.ai.run_recovery import RunJournal
+
+        if args.recovery_command == "list":
+            payload = {"runs": RunJournal.list_pending(project_root)}
+        elif args.recovery_command == "show":
+            from ai_automate_contro.ai.run_evidence import local_evidence
+
+            record = RunJournal.lookup(project_root, args.run_id)
+            payload = {"run": record, "local_evidence": local_evidence(record)}
+        elif args.recovery_command == "resolve":
+            payload = {"run": RunJournal(project_root).reconcile(args.run_id, args.decision, args.evidence)}
+        else:
+            raise ValueError(args.recovery_command)
+    except Exception as error:
+        print_json({"ok": False, "error_type": type(error).__name__, "error": str(error)})
+        return 1
+    print_json({"ok": True, **payload})
+    return 0
+
+
 def _run_cli(project_root: Path, argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except UserFacingError as error:
+        if not parser.recovery_parser.selected:
+            raise
+        print_json({"ok": False, "error_type": type(error).__name__, "error": "\n".join(error.details) or str(error)})
+        return error.exit_code
 
     if args.command is None:
         from ai_automate_contro.client import run_textual_client
@@ -64,6 +81,8 @@ def _run_cli(project_root: Path, argv: list[str] | None = None) -> int:
         return browser_install_result
 
     if args.command == "ai":
+        if args.ai_command == "recovery":
+            return _run_recovery(project_root, args)
         if args.ai_command == "check":
             from ai_automate_contro.ai.terminal import check_ai_terminal_service
 
@@ -89,9 +108,17 @@ def _run_cli(project_root: Path, argv: list[str] | None = None) -> int:
             app: AITerminal | None = None
             try:
                 app = AITerminal(project_root, service=args.service, thread_id=args.thread)
-                event_sink = _print_ai_ask_event_jsonl if args.events else None
+                recovery_hint = ""
+
+                def event_sink(event):
+                    nonlocal recovery_hint
+                    if event.kind == "error":
+                        recovery_hint = event.data.get("recovery_hint", "")
+                    if args.events:
+                        _print_ai_ask_event_jsonl(event)
+
                 try:
-                    result = app.ask_once(args.message, event_sink=event_sink)
+                    result = app.ask_once(args.message, event_sink=event_sink, acceptance_file=args.acceptance_file)
                 except Exception as error:
                     if args.json:
                         print_json(
@@ -100,14 +127,25 @@ def _run_cli(project_root: Path, argv: list[str] | None = None) -> int:
                                 "thread_id": args.thread,
                                 "error_type": type(error).__name__,
                                 "error": str(error),
-                                "formatted_error": app.format_error_message(error),
+                                "formatted_error": app.format_error_message(error, recovery_hint=recovery_hint),
                                 "checkpoint_path": str(app.checkpoint_path),
                                 "context_state": app._context_state(),
                             },
                             compact=args.compact,
                         )
                         return 1
+                    if recovery_hint:
+                        return print_cli_error(error, project_root=project_root, recovery_hint=recovery_hint)
                     raise
+                if args.acceptance_file is not None:
+                    acceptance = result["acceptance"]
+                    if args.json:
+                        print_json(result, compact=args.compact)
+                    else:
+                        print(f"验收 {acceptance['verdict']} {acceptance['reason']}")
+                        if acceptance["report_path"]:
+                            print(acceptance["report_path"])
+                    return 0 if acceptance["verdict"] == "passed" else 1
                 if args.json:
                     print_json(result, compact=args.compact)
                 else:
@@ -161,12 +199,6 @@ def _run_cli(project_root: Path, argv: list[str] | None = None) -> int:
             from ai_automate_contro.ai.response_parsing import self_check_chat_completion_stream_parser
 
             result = self_check_chat_completion_stream_parser()
-            print_json(result)
-            return 0 if result.get("ok") else 1
-        if args.self_check_command == "ai-services":
-            from ai_automate_contro.ai.service_self_check import self_check_ai_services
-
-            result = self_check_ai_services()
             print_json(result)
             return 0 if result.get("ok") else 1
         if args.self_check_command == "ai-terminal":
@@ -277,11 +309,36 @@ def run_cplan_cli(project_root: Path, argv: list[str] | None = None) -> int:
 
 def _run_cplan_cli(project_root: Path, argv: list[str] | None = None) -> int:
     parser = build_cplan_parser()
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments[:1] == ["agent-run"]:
+        from ai_automate_contro.app.agent_run import run_agent_cli
+
+        return run_agent_cli(project_root, parser, arguments)
     args = parser.parse_args(argv)
 
     browser_install_result = _run_install_browser_command(args)
     if browser_install_result is not None:
         return browser_install_result
+
+    if args.cplan_command == "mcp-browser":
+        from ai_automate_contro.app.agent_browser import serve
+
+        return serve(project_root, args.url, path_from_text(args.path).absolute())
+
+    if args.cplan_command == "mcp-library":
+        from ai_automate_contro.app.agent_library import serve
+
+        return serve(project_root, [path_from_text(file).resolve() for file in args.file])
+
+    if args.cplan_command == "mcp-explore":
+        from ai_automate_contro.app.agent_explore import serve
+
+        return serve(project_root, args.url, path_from_text(args.path).absolute())
+
+    if args.cplan_command == "mcp":
+        from ai_automate_contro.app.agent_mcp import serve
+
+        return serve(project_root, path_from_text(args.file).resolve())
 
     if args.cplan_command == "self-check":
         if args.self_check_command == "cli":
@@ -498,6 +555,15 @@ def _run_cplan_schedule_command(project_root: Path, args: object) -> int | None:
         result = schedule_manager.set_schedule_enabled(project_root, getattr(args, "id"), False)
         print(f"已禁用 schedule：{result['schedule']['id']}")
         return 0
+    if schedule_command == "resolve":
+        result = schedule_manager.resolve_schedule(
+            project_root, args.id, run_id=args.run_id, evidence=args.evidence,
+        )
+        if args.json:
+            print_json(result)
+        else:
+            print(f"已记录核实依据，未补跑：{result['id']}，运行标识 {args.run_id}")
+        return 0
     if schedule_command == "run-now":
         result = schedule_manager.run_schedule_now(project_root, getattr(args, "id"))
         if bool(getattr(args, "json", False)):
@@ -518,13 +584,20 @@ def _run_cplan_schedule_command(project_root: Path, args: object) -> int | None:
         elif bool(getattr(args, "once", False)):
             ran = result.get("last_result", {}).get("ran", [])
             print(f"schedule daemon 扫描完成：运行 {len(ran)} 个 schedule")
+            for item in result["last_result"]["results"]:
+                if item.get("reason") == "unresolved":
+                    print(f"{item['id']}：{item['error']}")
         return 0 if result.get("ok") else 1
     return None
 
 
 def _print_schedule_list(result: dict[str, object]) -> None:
     schedules = result.get("schedules", [])
-    if not schedules:
+    pending = result.get("pending", [])
+    for item in pending:
+        status = "执行中" if item["active"] else "待核实"
+        print(f"{status} {item['id']} | run_id={item['run_id']} | started={item['last_started_at']}")
+    if not schedules and not pending:
         print("暂无 schedule。")
         return
     for index, schedule in enumerate(schedules, start=1):
@@ -614,10 +687,14 @@ def _run_cplan_plan_command(project_root: Path, args: object) -> int | None:
         print(f"计划运行结果 {plan_result.status}：{plan_result.output_dir}")
         return 0 if plan_result.status == "passed" else 1
     if command == "debug-create":
+        from ai_automate_contro.debug.workspace import create_debug_workspace
+
         workspace = create_debug_workspace(getattr(args, "file"), project_root, name=getattr(args, "name", None))
         print(json.dumps(workspace.to_dict(), ensure_ascii=False, indent=2))
         return 0
     if command == "debug-prepare":
+        from ai_automate_contro.debug.failure_prepare import CPLAN_DEBUG_NEXT_ACTIONS, prepare_failure_debug_workspace
+
         result = prepare_failure_debug_workspace(
             project_root,
             getattr(args, "file"),
@@ -631,6 +708,8 @@ def _run_cplan_plan_command(project_root: Path, args: object) -> int | None:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     if command == "debug-inject":
+        from ai_automate_contro.debug.workspace import inject_debug_steps
+
         result = inject_debug_steps(
             getattr(args, "workspace"),
             presets=getattr(args, "preset"),
@@ -644,12 +723,16 @@ def _run_cplan_plan_command(project_root: Path, args: object) -> int | None:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
         return 0
     if command == "debug-patch":
+        from ai_automate_contro.debug.workspace import generate_debug_patch
+
         result = generate_debug_patch(getattr(args, "workspace"))
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
         if result.patch_path.exists():
             print(result.patch_path.read_text(encoding="utf-8"))
         return 0
     if command == "debug-apply":
+        from ai_automate_contro.debug.workspace import apply_debug_patch
+
         result = apply_debug_patch(getattr(args, "workspace"), yes=bool(getattr(args, "yes", False)))
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
         return 0
@@ -768,6 +851,8 @@ def _analyze_latest_run_failure_for_cplan(
 
 
 def _validate_plan_for_cplan(project_root: str | Path, plan_path: str | Path) -> dict[str, object]:
+    from ai_automate_contro.plans.validator import validate_plan_file
+
     result = validate_plan_file(plan_path, project_root)
     return {
         "ok": result.ok,

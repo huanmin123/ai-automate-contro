@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -9,9 +7,13 @@ from playwright.sync_api import Frame, FrameLocator, Locator, Page
 
 from ai_automate_contro.engine.conditions import ConditionEvaluator
 from ai_automate_contro.engine.runtime import RuntimeState
+from ai_automate_contro.engine.step_overrides import DeferredStep, render_platform_step, render_step_field
 from ai_automate_contro.engine.template import render_value
 from ai_automate_contro.plans.validation_rules import ACTIONS_BY_AUTOMATION_TYPE
-from ai_automate_contro.support.platforms import current_platform_name, normalize_platform_name, platform_lookup_keys
+from ai_automate_contro.support.platforms import (
+    current_platform_name,
+    normalize_platform_name,
+)
 
 from . import (
     ai_task,
@@ -58,40 +60,46 @@ class ActionExecutor:
     def __init__(self, state: RuntimeState) -> None:
         self.state = state
         self.conditions = ConditionEvaluator(state)
+        self._top_level_step: int | None = None
+        self.previous_text_extract: str | None = None
 
     def run(self, steps: list[dict[str, Any]]) -> None:
-        for raw_step in steps:
-            self._raise_if_interrupted()
-            self._run_step(raw_step)
-            self._raise_if_interrupted()
+        # Recursive runs belong to the same step in the main plan.
+        parent_step = self._top_level_step
+        # A sub-plan, branch or loop iteration starts a separate sequence.
+        self.previous_text_extract = None
+        try:
+            for index, raw_step in enumerate(steps, start=1):
+                self._raise_if_interrupted()
+                self._top_level_step = parent_step or index
+                self.previous_text_extract = self._run_step(raw_step)
+                self._raise_if_interrupted()
+        finally:
+            self.previous_text_extract = None
+            self._top_level_step = parent_step
 
-    def _run_step(self, raw_step: dict[str, Any]) -> None:
+    def _run_step(self, raw_step: dict[str, Any]) -> str | None:
         self._raise_if_interrupted()
         action = raw_step["action"]
-        if action in {"if", "foreach", "retry", "trigger"}:
-            step = raw_step
-        else:
-            step = render_value(raw_step, self.state.variables)
-        step = self._apply_platform_overrides(step, action=str(action))
+        step = self._prepare_step(raw_step)
         step_number = self.state.next_step_number()
         step_name = step.get("name", action)
         step_summary = _step_progress_summary(action, step)
-        self.state.logger.log(
-            "info",
-            f"step {step_number} start",
-            step=step_number,
-            action=action,
-            step_name=step_name,
-            step_summary=step_summary,
-        )
-        self.state.state_writer.mark_step_started(step=step_number, action=action, step_name=step_name)
+        step_fields = {
+            "step": step_number,
+            "top_level_step": self._top_level_step,
+            "action": action,
+            "step_name": step_name,
+        }
+        self.state.logger.log("info", f"step {step_number} start", **step_fields, step_summary=step_summary)
+        self.state.state_writer.mark_step_started(**step_fields)
         handler = self._resolve_action_handler(action)
         if handler is None:
             raise ValueError(f"Unsupported action: {action}")
         self._ensure_action_allowed(action)
 
         try:
-            handler(step)
+            value = handler(step)
         except Exception as error:
             failure_capture.capture_failure_state(
                 self.state,
@@ -105,23 +113,15 @@ class ActionExecutor:
             self.state.logger.log(
                 "error",
                 f"step {step_number} failed",
-                step=step_number,
-                action=action,
-                step_name=step_name,
+                **step_fields,
                 step_summary=step_summary,
                 error=str(error),
             )
             raise
 
-        self.state.logger.log(
-            "info",
-            f"step {step_number} finished",
-            step=step_number,
-            action=action,
-            step_name=step_name,
-            step_summary=step_summary,
-        )
-        self.state.state_writer.mark_step_finished(step=step_number, action=action, step_name=step_name)
+        self.state.logger.log("info", f"step {step_number} finished", **step_fields, step_summary=step_summary)
+        self.state.state_writer.mark_step_finished(**step_fields)
+        return value if action == "extract" and step["type"] == "text" else None
 
     def _raise_if_interrupted(self) -> None:
         checker = getattr(self.state, "interrupt_requested", None)
@@ -154,37 +154,23 @@ class ActionExecutor:
             return
         raise ValueError(f"automation_type={automation_type} 不支持 action：{action}")
 
-    def _apply_platform_overrides(self, step: dict[str, Any], *, action: str) -> dict[str, Any]:
-        if "platform_overrides" not in step:
-            return step
-        overrides = step.get("platform_overrides")
-        base_step = {key: deepcopy(value) for key, value in step.items() if key != "platform_overrides"}
-        if overrides in (None, ""):
-            return base_step
-        if not isinstance(overrides, Mapping):
-            raise ValueError("platform_overrides 必须是对象，键为平台名，值为要覆盖的 step 字段。")
-        platform_name = self._step_platform_name(base_step)
-        selected_override: Any = None
-        for key in platform_lookup_keys(platform_name):
-            if key in overrides:
-                selected_override = overrides[key]
-                break
-        if selected_override is None and "default" in overrides:
-            selected_override = overrides["default"]
-        if selected_override is None:
-            return base_step
-        if not isinstance(selected_override, Mapping):
-            raise ValueError(f"platform_overrides.{platform_name} 必须是对象。")
-        if "action" in selected_override and selected_override["action"] != action:
-            raise ValueError("platform_overrides 不允许切换 action；请保持同一 action 名称并只覆盖参数。")
-        return _merge_platform_override(base_step, selected_override, action=action, top_level=True)
+    def _prepare_step(self, step: dict[str, Any]) -> dict[str, Any]:
+        action = step["action"]
+        deferred = action in {"if", "foreach", "retry", "trigger"}
+        if "platform_overrides" not in step and not isinstance(step, DeferredStep):
+            if deferred:
+                return step
+            if action not in {"event", "dialog"} or "trigger" not in step:
+                return render_value(step, self.state.variables)
+
+        return render_platform_step(step, self.state.variables, self._step_platform_name)
 
     def _step_platform_name(self, step: dict[str, Any]) -> str:
-        desktop_name = step.get("desktop")
+        desktop_name = render_step_field(step, "desktop", self.state.variables)
         if isinstance(desktop_name, str) and desktop_name in self.state.desktop_sessions:
             return normalize_platform_name(self.state.desktop_sessions[desktop_name].platform)
         if step.get("action") == "open_desktop":
-            raw_platform = step.get("platform", "auto")
+            raw_platform = render_step_field(step, "platform", self.state.variables)
             if str(raw_platform or "auto") == "auto":
                 return current_platform_name()
             return normalize_platform_name(str(raw_platform))
@@ -288,31 +274,6 @@ def _locator_options(step: dict[str, Any], *allowed_fields: str) -> dict[str, An
         if field in step:
             options[field] = step[field]
     return options
-
-
-def _merge_platform_override(
-    base: dict[str, Any],
-    override: Mapping[str, Any],
-    *,
-    action: str,
-    top_level: bool = False,
-) -> dict[str, Any]:
-    merged = deepcopy(base)
-    for key, value in override.items():
-        if key == "platform_overrides":
-            continue
-        if top_level and key == "action":
-            if value != action:
-                raise ValueError("platform_overrides 不允许切换 action；请保持同一 action 名称并只覆盖参数。")
-            continue
-        current = merged.get(key)
-        if isinstance(current, dict) and isinstance(value, Mapping):
-            merged[key] = _merge_platform_override(current, value, action=action)
-        else:
-            merged[key] = deepcopy(value)
-    if top_level:
-        merged["action"] = action
-    return merged
 
 
 def _step_progress_summary(action: str, step: dict[str, Any]) -> str:

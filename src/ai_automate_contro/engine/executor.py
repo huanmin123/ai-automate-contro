@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from playwright.sync_api import sync_playwright
 
 from ai_automate_contro.engine.actions import ActionExecutor
+from ai_automate_contro.engine.fill_evidence import FillRun
 from ai_automate_contro.plans.config import load_plan_config
 from ai_automate_contro.plans.validator import validate_plan_file
 from ai_automate_contro.support.logger import RunLogger
@@ -32,6 +33,8 @@ def execute_plan(
     interrupt_checker: Callable[[], bool] | None = None,
     run_event_handler: Callable[[dict[str, Any]], None] | None = None,
     log_echo: bool = True,
+    browser_observation_handler: Callable[[RuntimeState], None] | None = None,
+    desktop_observation_handler: Callable[[RuntimeState], None] | None = None,
 ) -> PlanResult:
     root_path = Path(project_root).resolve()
     resolved_plan_path = path_from_text(plan_path).resolve() if plan_path else None
@@ -102,6 +105,11 @@ def execute_plan(
             manual_confirmation_handler=manual_confirmation_handler,
             interrupt_checker=interrupt_checker,
         )
+        if automation_type == "browser":
+            try:
+                state.fill_run = FillRun.from_plan(plan, started_at)
+            except Exception as error:
+                logger.log("warning", "fill repair plan capture failed", error=str(error))
         state.state_writer.mark_started()
         state.logger.log("info", "plan started", run_name=resolved_run_name, plan_path=str(resolved_plan_path) if resolved_plan_path else None)
         executor = ActionExecutor(state)
@@ -120,6 +128,8 @@ def execute_plan(
         try:
             with desktop_mutex_context:
                 executor.run(plan.get("steps", []))
+                if automation_type == "desktop" and desktop_observation_handler is not None:
+                    desktop_observation_handler(state)
         except KeyboardInterrupt as error:
             status = "stopped"
             error_message = str(error) or "用户中断。"
@@ -153,6 +163,8 @@ def execute_plan(
                             "warning",
                             "post-run inspection wait requested but no confirmation handler is available",
                         )
+                if status == "passed" and automation_type == "browser" and browser_observation_handler is not None:
+                    browser_observation_handler(state)
             finally:
                 state.close_all()
             state.logger.log("info", "plan finished", run_name=resolved_run_name)

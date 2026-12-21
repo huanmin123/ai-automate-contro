@@ -28,10 +28,11 @@ from ai_automate_contro.client.textual_app import (
     MessageBlock,
     MetaBlock,
     PendingQueuePanel,
+    THINKING_FRAMES,
     THINKING_IDLE_TICKS,
     THINKING_TICK_SECONDS,
     ToolBlock,
-    WorkPlanPanel,
+    TurnSummary,
     ActivityBlock,
     _format_approval_text,
     _format_transcript_markdown,
@@ -44,14 +45,242 @@ def self_check_textual_client(project_root: str | Path) -> dict[str, Any]:
     return asyncio.run(_self_check_textual_client_async(Path(project_root).resolve()))
 
 
+async def _check_transcript_follow() -> dict[str, Any]:
+    app = AICTextualApp(FakeAgentBackend(response="ok"))
+    async with app.run_test(size=(60, 20)) as pilot:
+        transcript = app.query_one("#transcript")
+        composer = app.query_one("#composer", Composer)
+        row = app.query_one("#composer_row")
+        checks = {"compact": row.region.height == 3}
+        composer.text = "草稿\n第二行"
+        composer.move_cursor((0, 1))
+        await pilot.pause()
+        checks["expanded"] = row.region.height == 4
+        await pilot.press("f1", "pagedown")
+        await pilot.pause(0.25)
+        checks["shortcut_scroll"] = app.screen.query_one("VerticalScroll").scroll_y > 0
+        await pilot.press("escape")
+        checks["shortcut_draft"] = composer.has_focus and composer.cursor_location == (0, 1)
+        await app._add_message("历史\n" * 40, role="user")
+        await pilot.pause()
+        checks["following"] = transcript.max_scroll_y > 3 and transcript.is_vertical_scroll_end
+        await pilot.press("pageup")
+        await pilot.pause()
+        y = transcript.scroll_y
+        checks["page_up"] = 0 < y < transcript.max_scroll_y and transcript.latest.display
+        await pilot.press("pagedown")
+        await pilot.pause()
+        checks["page_down"] = transcript.is_vertical_scroll_end and not transcript.latest.display and composer.has_focus
+        transcript.scroll_to(y=3, animate=False)
+        await pilot.pause()
+        await app._handle_client_event(ClientEvent(kind="assistant_delta", text="输出\n" * 6))
+        await app._handle_client_event(ClientEvent(kind="assistant_done"))
+        await pilot.pause()
+        checks["reading"] = transcript.scroll_y == 3 and transcript.latest.unread
+        await pilot.click(transcript.latest)
+        await pilot.pause()
+        checks["clicked"] = transcript.is_vertical_scroll_end and not transcript.latest.display
+        await app._handle_client_event(ClientEvent(kind="assistant_delta", text="开始"))
+        await pilot.pause()
+        await pilot.press("pageup")
+        await pilot.pause()
+        checks["no_old_unread"] = transcript.latest.display and not transcript.latest.unread
+        for _ in range(12):
+            await app._handle_client_event(ClientEvent(kind="assistant_delta", text="继续"))
+        await app._handle_client_event(ClientEvent(kind="assistant_done"))
+        await pilot.pause()
+        checks["mid_stream"] = transcript.latest.unread and str(transcript.latest.content).count("有新消息") == 1
+        await pilot.press("alt+end")
+        await pilot.pause()
+        checks["returned"] = transcript.is_vertical_scroll_end and not transcript.latest.unread
+        await app._add_message("新消息", role="user")
+        await pilot.pause()
+        checks["resumed"] = transcript.is_vertical_scroll_end
+        checks["draft"] = composer.has_focus and composer.text == "草稿\n第二行" and composer.cursor_location == (0, 1)
+        composer.clear()
+        await pilot.pause()
+        checks["shrink"] = row.region.height == 3
+    return {"name": "textual_client_transcript_follow", "passed": all(checks.values()), "detail": checks}
+
+
+async def _check_compact_layout() -> dict[str, Any]:
+    app = AICTextualApp(FakeAgentBackend())
+    async with app.run_test(size=(36, 14)) as pilot:
+        await pilot.pause()
+        transcript = app.query_one("#transcript")
+        initial = transcript.region.height
+        await pilot.press("slash", *(["down"] * COMMAND_PALETTE_VISIBLE_ROWS))
+        palette = app.query_one(CommandPalette)
+        selected = palette.selected_command()
+        menu_ok = (
+            palette.region.height == COMMAND_PALETTE_VISIBLE_ROWS
+            and selected is not None and f"› /{selected.name}" in str(palette.content)
+            and app.query_one("#status").region.bottom <= app.size.height
+        )
+        app.query_one(Composer).clear()
+        await pilot.pause()
+        first_update = ClientEvent("work_plan_updated", data={"items": [
+            {"title": "原始步骤", "status": "in_progress"},
+        ]})
+        await app._handle_client_event(first_update)
+        await app._handle_client_event(first_update)
+        summary, title, note = "摘" * 160, "题" * 120, "注" * 180
+        items = [{"title": f"步骤{i}"} for i in range(11)]
+        items.append({"title": title, "note": note, "status": "in_progress"})
+        await app._handle_client_event(ClientEvent(
+            "activity", text="更新工作计划", data={"source_kind": "work_plan_updated", "category": "plan"},
+        ))
+        goal = {
+            "objective": "核对订单数量", "constraints": ["只读订单"], "acceptance": ["总数一致"],
+            "status": "blocked", "blocker": "等待登录确认", "evidence": [],
+        }
+        await app._handle_client_event(ClientEvent(
+            "work_plan_updated", data={"summary": summary, "items": items, "goal": goal},
+        ))
+        await pilot.pause()
+        checks = {
+            "menu": menu_ok,
+            "one_progress": len(app.query(MessageBlock)) == 1 and app.query_one(ActivityBlock).region.height == 1,
+            "no_panel": transcript.region.height == initial and not app.query("#work_plan_panel"),
+            "activity_export": "更新工作计划" in _format_transcript_markdown(app._transcript_records),
+            "blocked_progress": "阻塞" in app.query_one(ActivityBlock).text,
+            "compact_context": all(
+                value not in app._active_turn_input_context()["work_plan"] for value in [title, goal["blocker"]]
+            ),
+        }
+        await app._handle_local_command("/plan")
+        reply = app.query_one(MetaBlock).text
+        checks["progress_export"] = _format_transcript_markdown(app._transcript_records).count("原始步骤") == 2
+        checks["full_goal"] = all(
+            value in reply for value in [goal["objective"], goal["blocker"], *goal["constraints"], *goal["acceptance"]]
+        )
+        checks["full_plan"] = all(value in reply for value in [summary, title, note, *(f"步骤{i}" for i in range(11))])
+        app._backend_status = {
+            "service": "service-name", "thread_id": "thread-id", "pending_attachments": 2,
+            "pending_approval": True, "pending_approval_kind": "tool_approval",
+        }
+        app._render_status()
+        status = app._format_status_line()
+        checks["status"] = (
+            status.startswith("等待工具审批") and "图片 2" in status and "Esc 拒绝" in status
+            and "service-name" not in status and "thread-id" not in status
+        )
+        await pilot.pause()
+        input_panel = app.query_one("#input_panel")
+        before_queue = input_panel.region.height
+        app._queue.extend(["第一条" * 30, "第二条", "第三条"])
+        app._sync_queue_panel()
+        await pilot.pause()
+        checks["queue"] = (
+            input_panel.region.height == before_queue + 1
+            and app.query_one(PendingQueuePanel).region.height == 1 and len(app._queue) == 3
+        )
+        turn = TurnSummary(message="无正文")
+        turn.tools_done.append("inspect_web_page")
+        await app._emit_turn_summary(turn)
+        checks["fallback"] = any("inspect_web_page" in block.text for block in app.query(".summary"))
+        await app._handle_client_event(first_update)
+        await app._handle_client_event(ClientEvent("tool_finished", title="read", text="ok"))
+        await app._handle_client_event(first_update)
+        checks["progress_boundary"] = len(app.query(".work-progress")) == 3
+        await app._clear_transcript()
+        await app._handle_client_event(first_update)
+        checks["progress_reset"] = len(app.query(".work-progress")) == 1
+    return {"name": "textual_client_compact_layout", "passed": all(checks.values()), "detail": checks}
+
+
+async def _check_work_plan_snapshots(*, refresh: bool) -> dict[str, Any]:
+    class SnapshotBackend(FakeAgentBackend):
+        async def status_snapshot(self) -> dict[str, Any]:
+            return snapshot
+
+    snapshot: dict[str, Any] = {}
+    app = AICTextualApp(SnapshotBackend())
+
+    async def apply(data: dict[str, Any]) -> None:
+        nonlocal snapshot
+        if refresh:
+            snapshot = data
+            await app._refresh_backend_status()
+        else:
+            await app._handle_client_event(ClientEvent("context_updated", data=data))
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        title = "线程 A 的步骤"
+        goal = {
+            "objective": "线程 A 的目标", "constraints": [], "acceptance": ["总数一致"],
+            "status": "completed", "blocker": "", "evidence": ["导出与页面均为 20 条"],
+        }
+        plan = {"thread_id": "A", "context_state": {
+            "work_plan_items": [{"title": title, "status": "completed"}], "work_plan_goal": goal,
+        }}
+
+        def shows_plan() -> bool:
+            text = app._work_plan.render_text()
+            return all(value in text for value in [title, goal["objective"], *goal["evidence"]])
+
+        await apply(plan)
+        checks = {"initial": shows_plan()}
+        await apply({"thread_id": "A", "context_state": {}})
+        checks["same_thread"] = shows_plan()
+        await apply({"context_state": {}})
+        checks["partial"] = shows_plan()
+        await apply({"thread_id": "B"})
+        checks["switched"] = not app._work_plan.items and not app._work_plan.goal and not app.query(MessageBlock)
+        before = len(app.query(MessageBlock))
+        await app._handle_local_command("/plan")
+        replies = [message.text for message in list(app.query(MessageBlock))[before:]]
+        checks["empty_reply"] = len(replies) == 1 and "当前没有工作计划" in replies[0] and title not in replies[0]
+        await apply(plan)
+        checks["restored"] = shows_plan()
+        await apply({"thread_id": "A", "context_state": {"work_plan_items": []}})
+        checks["cleared"] = not app._work_plan.items and not app._work_plan.goal
+
+    return {
+        "name": "textual_work_plan_refresh" if refresh else "textual_work_plan_events",
+        "passed": all(checks.values()),
+        "detail": {"checks": checks, "replies": replies},
+    }
+
+
 async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]:
+    from ai_automate_contro.client.approval_self_check import check_approval_choices
+    from ai_automate_contro.client.copy_self_check import check_copy
+    from ai_automate_contro.client.queue_self_check import check_queue
+    from ai_automate_contro.client.markdown_self_check import check_markdown
+    from ai_automate_contro.client.image_self_check import check_images
+    from ai_automate_contro.client.path_self_check import check_paths
+    from ai_automate_contro.client.session_self_check import check_sessions
+    from ai_automate_contro.client.stream_self_check import check_stream
+    from ai_automate_contro.client.tool_self_check import check_tools
+    from ai_automate_contro.client.paste_self_check import check_paste
+    from ai_automate_contro.client.search_self_check import check_search
+    from ai_automate_contro.client.input_self_check import check_input_interactions
+    from ai_automate_contro.client.presentation_self_check import check_presentation
+    from ai_automate_contro.client.transcript_self_check import check_transcript_window
+
+    presentation = await check_presentation()
+    approval_choices = await check_approval_choices()
+    copy_check = await check_copy()
+    queue_check = await check_queue()
+    markdown_check = await check_markdown()
+    images_result = await check_images()
+    paths_result = await check_paths()
+    sessions_result = await check_sessions()
+    stream_result = await check_stream()
+    tools_result = await check_tools()
+    paste = await check_paste()
+    search = await check_search()
+    transitions = await _check_transcript_transitions()
+    input_interactions = await check_input_interactions()
+    window = await check_transcript_window()
     legacy_surface_result = _check_no_legacy_interactive_surface(project_root)
     backend = FakeAgentBackend(response="你好，我在。\n\n- 可以创建 plan\n- 可以运行 plan")
     app = AICTextualApp(backend)
     async with app.run_test(size=(100, 30)) as pilot:
         composer = app.query_one("#composer", Composer)
         composer.focus()
-        composer.text = "工具测试\n第二行"
         app._sync_composer_height()
         initial_height = int(composer.styles.height.value)
         composer.text = "续行\\"
@@ -86,9 +315,8 @@ async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]
         composer.text = "计划任务"
         await pilot.press("enter")
         await _wait_until_idle(app, pilot)
-        plan_panel = app.query_one("#work_plan_panel", WorkPlanPanel)
-        plan_panel_visible = bool(plan_panel.display)
-        plan_panel_text = str(plan_panel.render())
+        plan_panel_visible = bool(app.query("#work_plan_panel"))
+        plan_text = app._work_plan.render_text()
         composer.text = "/plan"
         await pilot.press("enter")
         await pilot.pause(0.2)
@@ -100,6 +328,7 @@ async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]
         approval_messages = [message for message in messages if message.has_class("approval")]
         error_messages = [message for message in messages if message.has_class("error")]
         summary_messages = [message for message in messages if message.has_class("summary")]
+        export_summaries = [text for role, text in app._transcript_records if role == "summary"]
         activity_messages = [message for message in messages if message.has_class("activity")]
         work_plan_query_messages = [
             message.text
@@ -115,8 +344,8 @@ async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]
     assistant_ok = len(assistant_messages) == 5 and all("你好，我在。" in message.text for message in assistant_messages)
     tool_ok = (
         len(tool_messages) >= 1
-        and any("工具 完成 inspect_web_page" in message.text for message in tool_messages)
-        and not any("工具 运行中 inspect_web_page" in message.text for message in tool_messages)
+        and any("已检查网页" in message.text for message in tool_messages)
+        and not any("正在检查网页" in message.text for message in tool_messages)
         and all("\n" not in message.text for message in tool_messages)
         and tool_block_count == 1
         and tool_done_class_ok
@@ -124,22 +353,22 @@ async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]
     approval_ok = len(approval_messages) == 1 and any("需要你确认" in message.text for message in approval_messages)
     error_ok = len(error_messages) == 1 and error_messages[0].text.startswith("error\n") and "模拟错误" in error_messages[0].text
     summary_ok = (
-        len(summary_messages) >= 2
-        and any("本轮结果" in message.text and "工具：完成 inspect_web_page" in message.text for message in summary_messages)
-        and any("错误" in message.text and "模拟错误" in message.text for message in summary_messages)
-        and any("进度：更新工作计划" in message.text and "下一步：按可见计划继续推进。" in message.text for message in summary_messages)
+        not summary_messages and len(export_summaries) >= 2
+        and any("本轮结果" in message and "工具：完成 inspect_web_page" in message for message in export_summaries)
+        and any("错误" in message and "模拟错误" in message for message in export_summaries)
+        and any("进度：更新工作计划" in message and "下一步：按可见计划继续推进。" in message for message in export_summaries)
     )
     activity_ok = (
         len(activity_messages) == 1
-        and any("计划" in message.text and "更新工作计划" in message.text for message in activity_messages)
+        and any("计划 1/3" in message.text and "检查工具输出" in message.text for message in activity_messages)
         and not any("inspect_web_page" in message.text for message in activity_messages)
         and all(isinstance(message, ActivityBlock) for message in activity_messages)
     )
     queue_ok = [message.text for message in user_messages] == expected_user_messages
     work_plan_ok = (
-        plan_panel_visible
-        and "计划 1/3" in plan_panel_text
-        and "检查工具输出" in plan_panel_text
+        not plan_panel_visible
+        and "计划 1/3" in plan_text
+        and "检查工具输出" in plan_text
         and bool(work_plan_query_messages)
     )
     multiline_shortcut_ok = line_continuation_text == "续行\n"
@@ -157,20 +386,23 @@ async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]
     )
     status_ok = status_text.startswith("就绪") or status_text.startswith("正在处理")
     composer_style_ok = (
-        COMPOSER_MIN_LINES == 4
-        and initial_height == 4
+        COMPOSER_MIN_LINES == 1
+        and initial_height == 1
         and "#composer .text-area--cursor" in css
         and "background: #ffd166" in css
-        and "min-height: 7" in css
+        and "min-height: 3" in css
         and "background: #2d3035" in css
     )
+    follow = await _check_transcript_follow()
+    compact = await _check_compact_layout()
+    stream = await _check_stream_coalescing()
+    plan_events = await _check_work_plan_snapshots(refresh=False)
+    plan_refresh = await _check_work_plan_snapshots(refresh=True)
     chrome_result = _check_textual_agent_chrome()
     thinking_result = await _check_textual_thinking_indicator()
     markdown_result = _check_textual_markdown_does_not_emit_terminal_hyperlinks()
     approval_guidance_result = _check_textual_approval_guidance_is_not_duplicated()
     transcript_export_result = _check_textual_transcript_export_keeps_raw_text()
-    transcript_context_export_result = _check_textual_transcript_export_includes_session_context()
-    plan_refresh_result = await _check_textual_plan_refresh_clears_stale_panel()
     duplicate_tool_result = await _check_textual_duplicate_tool_transcript_records()
     interrupt_result = await _check_textual_escape_interrupts_without_queue()
     queued_batch_result = await _check_textual_busy_messages_stay_queued_until_batch_consumed()
@@ -184,6 +416,7 @@ async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]
     delayed_confirmation_echo_result = await _check_confirmation_input_echoes_before_backend_returns()
     active_feedback_intervention_result = await _check_active_confirmation_feedback_becomes_intervention()
     natural_language_feedback_result = await _check_natural_language_continue_becomes_feedback()
+    context_status_result = await _check_textual_context_status()
     command_palette_result = await _check_textual_command_palette_and_local_commands()
     clipboard_text_paste_result = await _check_textual_clipboard_text_paste_once()
     clipboard_paste_result = await _check_textual_clipboard_image_paste()
@@ -205,6 +438,16 @@ async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]
             and activity_ok
             and queue_ok
             and work_plan_ok
+            and follow["passed"] and compact["passed"] and stream["passed"]
+            and presentation["passed"] and approval_choices["passed"]
+            and transitions["passed"] and input_interactions["passed"] and window["passed"]
+            and paste["passed"] and search["passed"]
+            and all(result["passed"] for result in (
+                images_result, paths_result, sessions_result, stream_result, tools_result,
+                copy_check, queue_check, markdown_check,
+            ))
+            and plan_events["passed"]
+            and plan_refresh["passed"]
             and multiline_shortcut_ok
             and modified_enter_newline_ok
             and enter_send_ok
@@ -217,8 +460,6 @@ async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]
             and markdown_result["passed"]
             and approval_guidance_result["passed"]
             and transcript_export_result["passed"]
-            and transcript_context_export_result["passed"]
-            and plan_refresh_result["passed"]
             and duplicate_tool_result["passed"]
             and interrupt_result["passed"]
             and queued_batch_result["passed"]
@@ -232,6 +473,7 @@ async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]
             and delayed_confirmation_echo_result["passed"]
             and active_feedback_intervention_result["passed"]
             and natural_language_feedback_result["passed"]
+            and context_status_result["passed"]
             and command_palette_result["passed"]
             and clipboard_text_paste_result["passed"]
             and clipboard_paste_result["passed"]
@@ -270,7 +512,7 @@ async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]
                 },
             },
             {
-                "name": "textual_client_summarizes_turn_results",
+                "name": "textual_client_exports_summary_without_repeating_reply",
                 "passed": summary_ok,
                 "detail": {"summary_messages": [message.text for message in summary_messages]},
             },
@@ -289,10 +531,30 @@ async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]
                 "passed": work_plan_ok,
                 "detail": {
                     "panel_visible": plan_panel_visible,
-                    "panel_text": plan_panel_text,
+                    "plan_text": plan_text,
                     "query_messages": work_plan_query_messages,
                 },
             },
+            follow,
+            compact,
+            stream,
+            presentation,
+            approval_choices,
+            transitions,
+            input_interactions,
+            window,
+            paste,
+            copy_check,
+            queue_check,
+            markdown_check,
+            images_result,
+            paths_result,
+            sessions_result,
+            stream_result,
+            tools_result,
+            search,
+            plan_events,
+            plan_refresh,
             {
                 "name": "textual_client_composer_height_tracks_resize",
                 "passed": resize_ok,
@@ -324,14 +586,14 @@ async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]
                 "detail": {"status": status_text},
             },
             {
-                "name": "textual_client_composer_is_large_and_cursor_visible",
+                "name": "textual_client_composer_is_compact_and_cursor_visible",
                 "passed": composer_style_ok,
                 "detail": {
                     "min_lines": COMPOSER_MIN_LINES,
                     "initial_height": initial_height,
                     "has_cursor_css": "#composer .text-area--cursor" in css,
                     "has_cursor_color": "background: #ffd166" in css,
-                    "has_large_row": "min-height: 7" in css,
+                    "has_compact_row": "min-height: 3" in css,
                     "has_composer_background": "background: #2d3035" in css,
                 },
             },
@@ -340,8 +602,6 @@ async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]
             markdown_result,
             approval_guidance_result,
             transcript_export_result,
-            transcript_context_export_result,
-            plan_refresh_result,
             duplicate_tool_result,
             interrupt_result,
             queued_batch_result,
@@ -355,6 +615,7 @@ async def _self_check_textual_client_async(project_root: Path) -> dict[str, Any]
             delayed_confirmation_echo_result,
             active_feedback_intervention_result,
             natural_language_feedback_result,
+            context_status_result,
             command_palette_result,
             clipboard_text_paste_result,
             clipboard_paste_result,
@@ -404,7 +665,7 @@ async def _check_textual_thinking_indicator() -> dict[str, Any]:
         ]
     passed = (
         "正在思考" in early_status
-        and "." in early_status
+        and any(frame in early_status for frame in THINKING_FRAMES)
         and "正在思考" in waiting_status
         and final_status.startswith("就绪")
         and "正在思考" not in final_status
@@ -470,82 +731,103 @@ def _check_textual_transcript_export_keeps_raw_text() -> dict[str, Any]:
     }
 
 
-def _check_textual_transcript_export_includes_session_context() -> dict[str, Any]:
-    export_text = _format_transcript_markdown(
-        [("user", "继续当前计划")],
-        session_context={
-            "thread_id": "active-thread",
-            "context_state": {
-                "current_plan_path": "plans/demo/plan.json",
-                "work_plan_id": "work-plan-123",
-                "work_plan_lifecycle": "active",
-            },
-        },
-    )
-    passed = (
-        "## Session Context" in export_text
-        and "active-thread" in export_text
-        and "work_plan_id: work-plan-123" in export_text
-        and "继续当前计划" in export_text
-    )
-    return {
-        "name": "textual_client_export_includes_session_context",
-        "passed": passed,
-        "detail": {"export_text": export_text},
-    }
+async def _check_transcript_transitions() -> dict[str, Any]:
+    from unittest.mock import patch
 
+    from ai_automate_contro.client.transcript import Transcript
 
-async def _check_textual_plan_refresh_clears_stale_panel() -> dict[str, Any]:
-    class EmptySnapshotBackend(FakeAgentBackend):
-        def __init__(self) -> None:
-            super().__init__(response="")
-            self.status_calls = 0
+    app = AICTextualApp(FakeAgentBackend())
+    checks: dict[str, bool] = {}
+    async with app.run_test(size=(48, 16)) as pilot:
+        transcript = app.query_one(Transcript)
+        await app._add_message("旧对话\n" * 35, role="user")
+        await app._handle_client_event(ClientEvent("assistant_delta", text="旧片段"))
+        await app._handle_client_event(ClientEvent("tool_started", title="旧工具"))
+        await pilot.pause()
+        app._active_summary = TurnSummary(message="清屏测试")
+        await app._handle_client_event(ClientEvent("tool_finished", title="旧工具", text="旧结果"))
+        original_clear = transcript.clear_blocks
+        entered = asyncio.Event()
+        resume = asyncio.Event()
 
-        async def status_snapshot(self) -> dict[str, Any]:
-            self.status_calls += 1
-            return {
-                "thread_id": "empty-thread",
-                "service": "fake",
-                "busy": False,
-                "pending_approval": False,
-                "context_state": {},
-            }
+        async def delayed_clear() -> None:
+            entered.set()
+            await resume.wait()
+            await original_clear()
 
-    backend = EmptySnapshotBackend()
-    app = AICTextualApp(backend)
-    async with app.run_test(size=(80, 24)) as pilot:
-        await pilot.pause(0.05)
-        calls_before_plan = backend.status_calls
-        app._backend_status = {
-            "thread_id": "planned-thread",
-            "context_state": {
-                "work_plan_items": [{"title": "旧计划", "status": "in_progress"}],
-                "work_plan_summary": "旧计划摘要",
-            },
-        }
-        app._sync_work_plan_from_status()
-        visible_before = bool(app.query_one("#work_plan_panel", WorkPlanPanel).display)
-        await app._handle_local_command("/plan")
-        panel = app.query_one("#work_plan_panel", WorkPlanPanel)
-        plan_message = [
-            message.text
-            for message in app.query(MessageBlock)
-            if message.has_class("meta")
-        ]
-        visible_after = bool(panel.display)
-        refreshed = backend.status_calls > calls_before_plan
-    passed = visible_before and not visible_after and refreshed and any("当前没有工作计划" in text for text in plan_message)
-    return {
-        "name": "textual_client_plan_refresh_clears_stale_work_plan",
-        "passed": passed,
-        "detail": {
-            "visible_before": visible_before,
-            "visible_after": visible_after,
-            "status_calls": backend.status_calls,
-            "calls_before_plan": calls_before_plan,
-            "plan_messages": plan_message,
-        },
-    }
+        with patch.object(transcript, "clear_blocks", delayed_clear):
+            clearing = asyncio.create_task(app._handle_local_command("/clear"))
+            await entered.wait()
+            arriving = asyncio.create_task(app._handle_client_event(ClientEvent("assistant_delta", text="清屏期间")))
+            await asyncio.sleep(0)
+            resume.set()
+            await asyncio.gather(clearing, arriving)
+        await app._handle_client_event(ClientEvent("assistant_delta", text="新回复"))
+        await app._handle_client_event(ClientEvent("assistant_done"))
+        await pilot.pause()
+        await app._emit_turn_summary(app._active_summary)
+        app._active_summary = None
+        blocks = list(app.query(MessageBlock))
+        checks["clear"] = (
+            len(blocks) == 1 and not blocks[0].streaming and blocks[0].text == "清屏期间新回复"
+            and app._transcript_records == [("assistant", blocks[0].text)] and not app._active_tools
+        )
+        for index in range(3):
+            await app._handle_client_event(ClientEvent("tool_started", title="读取"))
+            await app._handle_client_event(ClientEvent(
+                "tool_finished", title="读取", text=f"结果{index}", data={"ok": index != 1},
+            ))
+        group = app.query_one(ToolBlock)
+        checks["failure"] = group.has_class("tool-failed") and "失败 1" in group.text and "结果1" in group.text
+        await app._handle_client_event(ClientEvent("tool_finished", title="写入", text="完成"))
+        await app._handle_client_event(ClientEvent("tool_started", title="读取"))
+        app._mark_active_tools_interrupted()
+        checks["boundaries"] = len(app.query(ToolBlock)) == 3 and "已中断" in list(app.query(ToolBlock))[-1].text
+        await app._handle_local_command("/details")
+        await pilot.pause()
+        checks["expand"] = all(f"结果{i}" in group.text for i in range(3)) and group.region.height >= 3
+        await app._handle_local_command("/details")
+        await pilot.pause()
+        checks["collapse"] = group.region.height == 1 and group.has_class("tool-failed")
+
+        done = ClientEvent("tool_finished", title="read_project_file_slice", text="lines=2 path=a.md")
+        start = ClientEvent("tool_started", title=done.title)
+        error = ClientEvent("error", text="Request timed out.")
+        failure = ClientEvent("tool_finished", title=done.title, text="失败原因", data={"ok": False})
+        for case, events, visible in (
+            ("success", [start, done, start, done], False),
+            ("error", [error], False),
+            ("mixed", [done, error], True),
+            ("failure", [failure], True),
+            ("unfinished", [start, start, done], True),
+        ):
+            await app._clear_transcript()
+            app._active_summary = TurnSummary(case)
+            for event in events:
+                await app._handle_client_event(event)
+            await app._emit_turn_summary(app._active_summary)
+            app._active_summary = None
+            checks[f"summary_{case}"] = (
+                bool(app.query(".summary")) == visible
+                and sum(role == "summary" for role, _ in app._transcript_records) == 1
+                and (error not in events or "Request timed out." in app.query_one(".error", MessageBlock).text)
+            )
+        app._mark_active_tools_interrupted()
+        await app._clear_transcript()
+        await app._add_message("历史\n" * 40, role="user")
+        app._work_plan.update_plan([{"title": f"步骤{i}" * 10} for i in range(12)])
+        await pilot.pause()
+        for command in ("/plan", "/status"):
+            transcript.scroll_to(y=2, animate=False)
+            await pilot.pause()
+            await app._handle_local_command(command)
+            reply = list(app.query(MetaBlock))[-1]
+            for _ in range(20):
+                await pilot.pause(0.02)
+                if transcript.content_region.y <= reply.region.y < transcript.content_region.bottom:
+                    break
+            checks[command] = transcript.content_region.y <= reply.region.y < transcript.content_region.bottom
+    return {"name": "textual_client_transcript_transitions", "passed": all(checks.values()), "detail": checks}
 
 
 async def _check_textual_duplicate_tool_transcript_records() -> dict[str, Any]:
@@ -568,9 +850,9 @@ async def _check_textual_duplicate_tool_transcript_records() -> dict[str, Any]:
             "工具 完成 inspect_web_page first result",
             "工具 完成 inspect_web_page second result",
         ]
-        and compact_tool_blocks == compact_tool_records
+        and len(compact_tool_blocks) == 1 and "2 次" in compact_tool_blocks[0]
         and len(detailed_tool_records) == 2
-        and detailed_tool_blocks == detailed_tool_records
+        and detailed_tool_blocks == ["\n\n".join(detailed_tool_records)]
         and "first result" in detailed_tool_records[0]
         and "second result" in detailed_tool_records[1]
         and detailed_tool_records[0] != detailed_tool_records[1]
@@ -987,9 +1269,9 @@ def _check_textual_agent_chrome() -> dict[str, Any]:
         and ".tool-running" in css
         and ".tool-done" in css
         and ".tool-failed" in css
-        and ".tool {\n        color: #b8b2a7;\n        background: #101214;" in css
+        and ".tool {\n        color: #a7afba;\n        background: #101214;" in css
         and "border-left: tall #4e5560" not in css
-        and ".tool {\n        color: #b8b2a7;\n        background: #101214;\n        height: 1;" in css
+        and ".tool {\n        color: #a7afba;\n        background: #101214;\n        height: 1;" in css
         and ".tool-details" in css
         and "background: #101214" in css
         and not any(fragment in css for fragment in forbidden_light_fragments)
@@ -1422,6 +1704,52 @@ async def _check_natural_language_continue_becomes_feedback() -> dict[str, Any]:
     }
 
 
+async def _check_textual_context_status() -> dict[str, Any]:
+    with TemporaryDirectory(prefix="textual-context-") as temp:
+        root = Path(temp)
+        path = root / ".keygen" / "ai-usage.sqlite"
+        backend = AITerminalBackend(root, thread_id="context-test")
+        app = AICTextualApp(backend, project_root=root)
+        async with app.run_test(size=(90, 24)) as pilot:
+            composer = app.query_one("#composer", Composer)
+            composer.text = "/status"
+            await pilot.press("enter")
+            await pilot.pause()
+            cold = next((m.text for m in app.query(MessageBlock) if "状态：" in m.text), "")
+            command_cold = not backend._preload_started
+            composer.text = "普通草稿"
+            await pilot.pause()
+            stayed_cold = (
+                command_cold and backend._preload_started and backend._terminal is None
+                and not (root / ".keygen" / "ai-terminal-checkpoints.sqlite").exists()
+            )
+            snapshot = await backend.status_snapshot()
+            window = dict(model_context_token_limit=128000, max_output_tokens=4096, reasoning_effort=None,
+                          last_request=dict(total_tokens=5180, system_tokens=10, tool_tokens=20,
+                                            history_tokens=30, image_tokens=1024))
+            backend._terminal = SimpleNamespace(
+                client_status_snapshot=lambda: dict(snapshot, estimated_tokens=0, context_window=window),
+                close=lambda: None,
+            )
+            composer.text = "/status"
+            await pilot.press("enter")
+            await pilot.pause()
+            hot = next((m.text for m in app.query(MessageBlock) if "模型窗口" in m.text), "")
+        no_usage_db = not path.exists()
+    cold_expected = "会话  context-test"
+    hot_expected = ("当前历史窗口估算  0 token", "模型窗口  128000", "含预留 5180", "系统 10，工具 20，历史 30，图片 1024")
+    return {
+        "name": "textual_client_context_status",
+        "passed": (
+            stayed_cold and "usage" not in snapshot and no_usage_db
+            and cold_expected in cold and "未知" not in cold and "<无>" not in cold
+            and all(part in hot for part in hot_expected)
+            and all(part not in cold + hot for part in ("累计用量", "已知 token", "估价", "覆盖率"))
+        ),
+        "detail": {"cold": cold, "hot": hot, "stayed_cold": stayed_cold},
+    }
+
+
 async def _check_textual_command_palette_and_local_commands() -> dict[str, Any]:
     with TemporaryDirectory(prefix="textual-local-command-self-check-") as raw_temp_dir:
         project_root = Path(raw_temp_dir).resolve()
@@ -1520,7 +1848,7 @@ async def _check_textual_command_palette_and_local_commands() -> dict[str, Any]:
         and palette_scroll_offset > 0
         and palette_selection_visible
         and completed_text == "/sessions "
-        and not details_visible_in_palette
+        and details_visible_in_palette
         and details_enabled
         and not any(
             name in slash_palette_names
@@ -1533,7 +1861,6 @@ async def _check_textual_command_palette_and_local_commands() -> dict[str, Any]:
                 "compact",
                 "continue",
                 "debug",
-                "details",
                 "list",
                 "logs",
                 "output",
@@ -1551,7 +1878,7 @@ async def _check_textual_command_palette_and_local_commands() -> dict[str, Any]:
         and {"approve", "reject"}.issubset(set(approval_palette_names))
         and any("工具细节显示：开启" in message for message in meta_messages)
         and not any("AI 服务可用" in message for message in meta_messages)
-        and any("状态：" in message and "thread=fake" in message for message in meta_messages)
+        and any("状态：" in message and "会话  fake" in message for message in meta_messages)
         and any("工具 完成 inspect_web_page\n" in message and "x" * 500 in message for message in tool_messages)
         and bool(exports)
         and "## Meta" in export_text
@@ -1747,7 +2074,7 @@ async def _check_textual_pending_approval_status_survives_idle() -> dict[str, An
         pending_approval = bool(app._backend_status.get("pending_approval"))
     passed = (
         pending_approval
-        and "等待人工确认" in status_text
+        and "等待工具审批" in status_text
         and any("等待用户确认" in message for message in approval_messages)
     )
     return {
@@ -1762,12 +2089,7 @@ async def _check_textual_pending_approval_status_survives_idle() -> dict[str, An
 
 
 async def _check_ai_terminal_backend_interrupt_forks_stuck_worker(project_root: Path) -> dict[str, Any]:
-    import sys
-    from types import ModuleType
-
-    terminal_module_name = "ai_automate_contro.ai.terminal"
-    original_terminal_module = sys.modules.get(terminal_module_name)
-    terminal_module = original_terminal_module or ModuleType(terminal_module_name)
+    import ai_automate_contro.ai.terminal as terminal_module
 
     class FakeGraph:
         def __init__(self) -> None:
@@ -1778,8 +2100,6 @@ async def _check_ai_terminal_backend_interrupt_forks_stuck_worker(project_root: 
                 values={
                     "messages": ["stable-before-interrupt"],
                     "current_plan_path": "plans/demo/plan.json",
-                    "work_plan_items": [{"title": "继续当前计划", "status": "in_progress"}],
-                    "work_plan_summary": "活动计划",
                 }
             )
 
@@ -1794,9 +2114,7 @@ async def _check_ai_terminal_backend_interrupt_forks_stuck_worker(project_root: 
         def __init__(self, project_root: Path, *, service: str = "default", thread_id: str = "default") -> None:
             self.project_root = project_root
             self.service = service
-            # Deliberately differ from the original base id: intervention must
-            # fork from the terminal's resolved/current thread.
-            self.thread_id = "resolved-active" if thread_id == "self-check" else thread_id
+            self.thread_id = thread_id
             self.graph = FakeGraph()
             self.closed = False
             FakeTerminal.created.append(self)
@@ -1804,7 +2122,7 @@ async def _check_ai_terminal_backend_interrupt_forks_stuck_worker(project_root: 
         def _graph_config(self) -> dict[str, Any]:
             return {"configurable": {"thread_id": self.thread_id}}
 
-        def run_event_turn(self, message: str, sink: Any) -> None:
+        def run_event_turn(self, message: str, sink: Any, *, turn_stop: threading.Event) -> None:
             if message == "slow":
                 FakeTerminal.slow_started.set()
                 sink(SimpleNamespace(kind="status", text="正在思考", title="", data={}))
@@ -1828,17 +2146,7 @@ async def _check_ai_terminal_backend_interrupt_forks_stuck_worker(project_root: 
             return []
 
         def client_status_snapshot(self) -> dict[str, Any]:
-            values = self.graph.get_state(self._graph_config()).values
-            return {
-                "thread_id": self.thread_id,
-                "service": self.service,
-                "pending_approval": False,
-                "context_state": {
-                    "current_plan_path": values.get("current_plan_path", ""),
-                    "work_plan_items": values.get("work_plan_items", []),
-                    "work_plan_summary": values.get("work_plan_summary", ""),
-                },
-            }
+            return {"thread_id": self.thread_id, "service": self.service, "pending_approval": False}
 
         def _update_context_state(self, update: dict[str, Any]) -> None:
             return None
@@ -1852,20 +2160,12 @@ async def _check_ai_terminal_backend_interrupt_forks_stuck_worker(project_root: 
         def close(self) -> None:
             self.closed = True
 
-    original_terminal = getattr(terminal_module, "AITerminal", None)
+    original_terminal = terminal_module.AITerminal
     original_grace = backend_module.INTERRUPT_GRACE_SECONDS
-    sys.modules[terminal_module_name] = terminal_module
     terminal_module.AITerminal = FakeTerminal
     backend_module.INTERRUPT_GRACE_SECONDS = 0.01
     try:
         backend = AITerminalBackend(project_root, thread_id="self-check")
-        cold_snapshot = await backend.status_snapshot()
-        cold_status_materialized = (
-            cold_snapshot.get("thread_id") == "resolved-active"
-            and cold_snapshot.get("context_state", {}).get("current_plan_path") == "plans/demo/plan.json"
-            and cold_snapshot.get("context_state", {}).get("work_plan_items")
-            and len(FakeTerminal.created) == 1
-        )
         slow_events: list[ClientEvent] = []
 
         async def collect_slow() -> None:
@@ -1883,12 +2183,12 @@ async def _check_ai_terminal_backend_interrupt_forks_stuck_worker(project_root: 
         fork_seeded = bool(fork_terminal and fork_terminal.graph.updated_states)
         assistant_messages = [event.text for event in intervention_events if event.kind == "assistant_delta"]
         passed = (
-            cold_status_materialized
-            and interrupt_event.kind == "interrupted"
-            and created_threads[:2] == ["resolved-active", "resolved-active-intervention-1"]
-            and backend.thread_id == "resolved-active-intervention-1"
+            interrupt_event.kind == "interrupted"
+            and interrupt_event.text == "已中断当前 AI 回复。"
+            and created_threads[:2] == ["self-check", "self-check-intervention-1"]
+            and backend.thread_id == "self-check-intervention-1"
             and fork_seeded
-            and assistant_messages == ["介入 thread=resolved-active-intervention-1"]
+            and assistant_messages == ["介入 thread=self-check-intervention-1"]
         )
         return {
             "name": "ai_terminal_backend_interrupt_forks_stuck_worker_checkpoint",
@@ -1897,8 +2197,6 @@ async def _check_ai_terminal_backend_interrupt_forks_stuck_worker(project_root: 
                 "interrupt_event": {"kind": interrupt_event.kind, "text": interrupt_event.text},
                 "created_threads": created_threads,
                 "backend_thread": backend.thread_id,
-                "cold_snapshot": cold_snapshot,
-                "cold_status_materialized": cold_status_materialized,
                 "fork_seeded": fork_seeded,
                 "slow_events": [{"kind": event.kind, "text": event.text} for event in slow_events],
                 "intervention_events": [{"kind": event.kind, "text": event.text} for event in intervention_events],
@@ -1913,20 +2211,11 @@ async def _check_ai_terminal_backend_interrupt_forks_stuck_worker(project_root: 
     finally:
         FakeTerminal.slow_release.set()
         terminal_module.AITerminal = original_terminal
-        if original_terminal_module is None:
-            sys.modules.pop(terminal_module_name, None)
-        else:
-            sys.modules[terminal_module_name] = original_terminal_module
         backend_module.INTERRUPT_GRACE_SECONDS = original_grace
 
 
 async def _check_backend_confirmation_feedback_not_swallowed(project_root: Path) -> dict[str, Any]:
-    import sys
-    from types import ModuleType
-
-    terminal_module_name = "ai_automate_contro.ai.terminal"
-    original_terminal_module = sys.modules.get(terminal_module_name)
-    terminal_module = original_terminal_module or ModuleType(terminal_module_name)
+    from ai_automate_contro.ai import terminal as terminal_module
 
     class FakeTerminal:
         def __init__(self, project_root: Path, *, service: str = "default", thread_id: str = "default") -> None:
@@ -1974,8 +2263,7 @@ async def _check_backend_confirmation_feedback_not_swallowed(project_root: Path)
         def close(self) -> None:
             return None
 
-    original_terminal = getattr(terminal_module, "AITerminal", None)
-    sys.modules[terminal_module_name] = terminal_module
+    original_terminal = terminal_module.AITerminal
     terminal_module.AITerminal = FakeTerminal
     try:
         backend = AITerminalBackend(project_root, thread_id="confirmation-feedback")
@@ -2012,10 +2300,6 @@ async def _check_backend_confirmation_feedback_not_swallowed(project_root: Path)
         }
     finally:
         terminal_module.AITerminal = original_terminal
-        if original_terminal_module is None:
-            sys.modules.pop(terminal_module_name, None)
-        else:
-            sys.modules[terminal_module_name] = original_terminal_module
 
 
 async def _check_textual_activity_stream_stays_high_level() -> dict[str, Any]:
@@ -2029,12 +2313,12 @@ async def _check_textual_activity_stream_stays_high_level() -> dict[str, Any]:
         messages = list(app.query(MessageBlock))
         activity_messages = [message.text for message in messages if message.has_class("activity")]
         tool_messages = [message.text for message in messages if message.has_class("tool")]
-        summary_messages = [message.text for message in messages if message.has_class("summary")]
+        summary_messages = [text for role, text in app._transcript_records if role == "summary"]
     passed = (
         len(activity_messages) == 1
-        and any("更新工作计划" in message for message in activity_messages)
+        and any("计划 1/3" in message and "检查工具输出" in message for message in activity_messages)
         and not any("inspect_web_page" in message for message in activity_messages)
-        and any("工具 完成 inspect_web_page" in message for message in tool_messages)
+        and any("已检查网页" in message for message in tool_messages)
         and any("工具：完成 inspect_web_page" in message for message in summary_messages)
         and any("进度：更新工作计划" in message and "下一步：按可见计划继续推进。" in message for message in summary_messages)
     )
@@ -2063,14 +2347,13 @@ async def _check_textual_ui_snapshot_layout() -> dict[str, Any]:
         messages = list(app.query(MessageBlock))
         svg = app.export_screenshot()
         status_text = str(app.query_one("#status").content)
-        plan_panel = app.query_one("#work_plan_panel", WorkPlanPanel)
-        plan_panel_visible = bool(plan_panel.display)
+        plan_panel_visible = bool(app.query("#work_plan_panel"))
         role_counts = {
             role: sum(1 for message in messages if message.has_class(role))
             for role in ("user", "assistant", "tool", "activity", "approval", "error", "summary", "meta")
         }
         activity_messages = [message.text for message in messages if message.has_class("activity")]
-        summary_messages = [message.text for message in messages if message.has_class("summary")]
+        summary_messages = [text for role, text in app._transcript_records if role == "summary"]
     required_svg_tokens = [
         "需要你确认",
         "error",
@@ -2089,11 +2372,11 @@ async def _check_textual_ui_snapshot_layout() -> dict[str, Any]:
         and role_counts["activity"] == 1
         and role_counts["approval"] == 1
         and role_counts["error"] == 1
-        and role_counts["summary"] >= 2
-        and any("更新工作计划" in message for message in activity_messages)
+        and role_counts["summary"] == 0
+        and any("计划 1/3" in message and "检查工具输出" in message for message in activity_messages)
         and not any("inspect_web_page" in message for message in activity_messages)
         and any("工具：完成 inspect_web_page" in message for message in summary_messages)
-        and plan_panel_visible
+        and not plan_panel_visible
         and status_text.startswith("就绪")
     )
     return {
@@ -2113,26 +2396,17 @@ async def _check_textual_ui_snapshot_layout() -> dict[str, Any]:
 
 
 def _check_textual_slash_command_routing(project_root: Path) -> dict[str, Any]:
-    from ai_automate_contro.client.commands import client_command_suggestions, is_client_command_input
+    from ai_automate_contro.client.commands import client_command_suggestions
 
     slash_names = [command.name for command in client_command_suggestions("/")]
     forbidden = {"list", "use", "run", "continue", "close", "stop", "validate", "debug"}
-    routing_cases = {
-        "registered_status": is_client_command_input("/status"),
-        "registered_sessions": is_client_command_input("/sessions 10"),
-        "leading_space": not is_client_command_input(" /status"),
-        "unix_path": not is_client_command_input("/Users/anminhu/Downloads/config.json 用这个配置测试"),
-        "unknown_slash": not is_client_command_input("/unknown 用普通消息处理"),
-        "multiline_message": not is_client_command_input("/status\n继续处理"),
-    }
-    passed = not forbidden.intersection(slash_names) and all(routing_cases.values())
+    passed = not forbidden.intersection(slash_names)
     return {
         "name": "textual_client_has_no_plan_management_commands",
         "passed": passed,
         "detail": {
             "slash_names": slash_names,
             "forbidden_hits": sorted(forbidden.intersection(slash_names)),
-            "routing_cases": routing_cases,
         },
     }
 
@@ -2215,3 +2489,50 @@ async def _wait_until_idle(app: AICTextualApp, pilot: Any, *, attempts: int = 10
             await pilot.pause(0.05)
             return
         await pilot.pause(0.05)
+
+
+async def _check_stream_coalescing() -> dict[str, Any]:
+    from unittest.mock import patch
+
+    app = AICTextualApp(FakeAgentBackend(response="ok"))
+    checks: dict[str, bool] = {}
+    count = 512
+    chunk = "片段0123456789"
+    expected = "开头" + chunk * count
+    async with app.run_test(size=(60, 20)) as pilot:
+        await app._handle_client_event(ClientEvent("assistant_delta", text="开头"))
+        block = app.query_one(".assistant", MessageBlock)
+        with patch.object(block, "update", wraps=block.update) as updates:
+            for _ in range(count):
+                await app._handle_client_event(ClientEvent("assistant_delta", text=chunk))
+            with TemporaryDirectory() as folder:
+                export = app._export_transcript(str(Path(folder) / "export.md"))
+                copy = app._write_last_assistant_message(str(Path(folder) / "copy.md"))
+                checks["immediate_export"] = expected in export.read_text(encoding="utf-8")
+                checks["immediate_copy"] = copy.read_text(encoding="utf-8") == expected + "\n"
+            await pilot.pause(0.08)
+            burst_updates = updates.call_count
+            checks["coalesced"] = 0 < burst_updates < count
+            checks["streaming"] = block.streaming and str(block.content) == expected
+            await app._handle_client_event(ClientEvent("assistant_delta", text="结尾"))
+            await app._handle_client_event(ClientEvent("assistant_done"))
+            checks["final"] = not block.streaming and block.text == expected + "结尾"
+            await pilot.pause(0.08)
+            checks["no_late_update"] = updates.call_count == burst_updates + 1
+        for action in ("interrupt", "clear"):
+            await app._handle_client_event(ClientEvent("assistant_delta", text=action))
+            block = list(app.query(".assistant"))[-1]
+            with patch.object(block, "update", wraps=block.update) as updates:
+                if action == "interrupt":
+                    await app._interrupt_active_turn()
+                    checks[action] = not block.streaming and block.text == action
+                else:
+                    await app._clear_transcript()
+                    checks[action] = not app._transcript_records and not app.query(".assistant")
+                await pilot.pause(0.08)
+                checks[action + "_updates"] = updates.call_count == (1 if action == "interrupt" else 0)
+    return {
+        "name": "textual_client_stream_coalescing",
+        "passed": all(checks.values()),
+        "detail": {"deltas": count, "updates": burst_updates, "checks": checks},
+    }

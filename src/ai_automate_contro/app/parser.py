@@ -28,6 +28,13 @@ class UserFacingArgumentParser(argparse.ArgumentParser):
         super().__init__(*args, **kwargs)
         self.add_argument("-h", "--help", action="help", default=argparse.SUPPRESS, help="显示这段帮助信息并退出。")
 
+    selected = False
+
+    def parse_known_args(self, args=None, namespace=None):
+        # argparse enters this method only on the selected subcommand.
+        self.selected = True
+        return super().parse_known_args(args, namespace)
+
     def error(self, message: str) -> None:
         raise UserFacingError(
             "命令参数不正确。",
@@ -63,18 +70,29 @@ def build_parser() -> argparse.ArgumentParser:
     ai_parser = subparsers.add_parser(
         "ai",
         help="启动 Textual AI 客户端。",
-        usage="%(prog)s [--service SERVICE] [--thread THREAD] [check|ask] ...",
-        description="不带子命令时启动 Textual AI 客户端；带 check/ask 时执行一次性 AI 诊断或脚本化请求。",
+        usage="%(prog)s [--service SERVICE] [--thread THREAD] [check|ask|recovery] ...",
+        description="不带子命令时启动 Textual AI 客户端。check/ask 用于诊断或脚本化请求，recovery 用于本地核实运行。",
     )
     ai_parser.add_argument("--service", default="default", help="配置中的 AI 服务名称。")
     ai_parser.add_argument("--thread", default="", help="持久化 AI 会话线程 id；省略时恢复最近活动会话。")
     ai_subparsers = ai_parser.add_subparsers(dest="ai_command")
+    recovery = ai_subparsers.add_parser("recovery", help="查看或核实中断的运行，输出 JSON。")
+    parser.recovery_parser = recovery
+    commands = recovery.add_subparsers(dest="recovery_command", required=True)
+    commands.add_parser("list", help="列出项目内未结运行。")
+    show = commands.add_parser("show", help="只读查询账本及本次运行的状态和结果，不解除阻断。")
+    show.add_argument("run_id")
+    resolve = commands.add_parser("resolve", help="仅在业务核实未生效或已补偿后解除阻断。", allow_abbrev=False)
+    resolve.add_argument("run_id")
+    resolve.add_argument("--decision", required=True, choices=("no_effect", "compensated"))
+    resolve.add_argument("--evidence", required=True, help="业务核实或补偿依据。")
     ai_check_parser = ai_subparsers.add_parser("check", help="发送真实模型请求，诊断 AI 服务连通性。")
     ai_check_parser.add_argument("--message", default="只回复 ok", help="用于诊断的测试消息。")
     ai_check_parser.add_argument("--json", action="store_true", help="以 JSON 输出诊断结果。")
     ai_check_parser.add_argument("--compact", action="store_true", help="配合 --json 输出紧凑 JSON。")
     ai_ask_parser = ai_subparsers.add_parser("ask", help="发送一条 AI 消息并等待结果。")
     ai_ask_parser.add_argument("--message", required=True, help="要发送给 AI 的用户消息。")
+    ai_ask_parser.add_argument("--acceptance-file", help="用户提交的浏览器或 Windows 桌面独立验收 JSON 文件。")
     ai_ask_parser.add_argument("--json", action="store_true", help="以 JSON 输出完整结果。")
     ai_ask_parser.add_argument(
         "--events",
@@ -88,7 +106,6 @@ def build_parser() -> argparse.ArgumentParser:
     self_check_subparsers.add_parser("env", help="检查本地客户端环境依赖。")
     self_check_subparsers.add_parser("textual-client", help="检查 Textual AI 客户端渲染、队列和工具进度。")
     self_check_subparsers.add_parser("ai-stream", help="检查本地 chat completions 流式解析。")
-    self_check_subparsers.add_parser("ai-services", help="检查四种 AI 协议、通用参数和流式解析。")
     self_check_subparsers.add_parser("ai-terminal", help="检查 AI 会话、压缩和图片状态。")
     self_check_subparsers.add_parser("ai-tools", help="检查 LangChain StructuredTool 接线。")
     self_check_subparsers.add_parser("ai-plan-generation", help="模拟服务端 AI 的执行线识别和 plan 生成工具调用。")
@@ -191,6 +208,23 @@ def _add_cplan_subcommands(subparsers: argparse._SubParsersAction) -> None:
     validate_parser = subparsers.add_parser("validate", help="校验 plan 包。")
     validate_parser.add_argument("--file", required=True, help="入口 plan.json 路径。")
 
+    browser = subparsers.add_parser("mcp-browser", help="在同一浏览器中执行已授权的操作，并保存验证过的流程。")
+    browser.add_argument("--url", required=True, help="可信页面地址。")
+    browser.add_argument("--path", required=True, help="用于本次会话的新包目录。")
+
+    library = subparsers.add_parser("mcp-library", help="搜索并运行显式绑定的可信 Plan。")
+    library.add_argument("--file", required=True, action="append", help="已审查的 plan.json，可重复提供。")
+
+    explore = subparsers.add_parser("mcp-explore", help="探索固定页面中的静态表格并生成可复用的浏览器 Plan。")
+    explore.add_argument("--url", required=True, help="已授权的 HTTP、HTTPS 或 file 页面。")
+    explore.add_argument("--path", required=True, help="本次探索使用的新目录。")
+
+    mcp_parser = subparsers.add_parser("mcp", help="为一个已审查的 plan 启动本地 MCP stdio 服务。")
+    mcp_parser.add_argument("--file", required=True, help="绑定的 plan.json 路径。")
+
+    agent_parser = subparsers.add_parser("agent-run", help="从 stdin 读取 JSON，非交互运行已审查的 plan 并返回单行 JSON。")
+    agent_parser.add_argument("--file", required=True, help="入口 plan.json 路径。")
+
     run_parser = subparsers.add_parser("run", help="运行 plan 包。")
     run_parser.add_argument("--file", required=True, help="入口 plan.json 路径。")
     run_parser.add_argument("--run-name", help="覆盖用于输出目录命名的运行名称。")
@@ -225,6 +259,11 @@ def _add_cplan_subcommands(subparsers: argparse._SubParsersAction) -> None:
     schedule_run_now_parser = schedule_subparsers.add_parser("run-now", help="立即运行一个 schedule。")
     schedule_run_now_parser.add_argument("id", help="schedule id。")
     schedule_run_now_parser.add_argument("--json", action="store_true", help="以 JSON 输出。")
+    resolve = schedule_subparsers.add_parser("resolve", help="人工核实中断记录后恢复未来调度，不补跑。")
+    resolve.add_argument("id", help="schedule id。")
+    resolve.add_argument("--run-id", required=True, help="schedule list 中待核实的运行标识。")
+    resolve.add_argument("--evidence", required=True, help="人工核实依据，记录在本地状态文件。")
+    resolve.add_argument("--json", action="store_true", help="以 JSON 输出。")
     schedule_daemon_parser = schedule_subparsers.add_parser("daemon", help="启动 schedule daemon。")
     schedule_daemon_parser.add_argument("--poll-seconds", type=float, default=60.0, help="扫描间隔秒数。")
     schedule_daemon_parser.add_argument("--once", action="store_true", help="只扫描一次后退出，适合测试和系统任务计划程序。")

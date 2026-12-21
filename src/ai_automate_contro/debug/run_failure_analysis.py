@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ai_automate_contro.debug.failure_diagnosis import diagnose_failure
 from ai_automate_contro.debug.failure_dom import summarize_failure_html
 from ai_automate_contro.engine.desktop.targeting import compact_targeting
 from ai_automate_contro.debug.run_artifacts import (
@@ -13,6 +14,7 @@ from ai_automate_contro.debug.run_artifacts import (
     clamp_count,
     read_json_if_exists,
     read_jsonl_tail,
+    read_run_record_if_exists,
     read_text_preview,
     tail_lines,
 )
@@ -32,8 +34,8 @@ def analyze_latest_run_failure_tool(
     run_output_dir = resolve_run_output_dir(resolved_plan_path, output_dir)
     resolved_log_lines = clamp_count(log_lines, max_count=MAX_RUN_LOG_LINES)
     resolved_event_lines = clamp_count(event_lines, max_count=MAX_RUN_EVENT_LINES)
-    state = read_json_if_exists(run_output_dir / "state.json")
-    result = read_json_if_exists(run_output_dir / "result.json")
+    state = read_run_record_if_exists(run_output_dir / "state.json")
+    result = read_run_record_if_exists(run_output_dir / "result.json")
     events = read_jsonl_tail(run_output_dir / "events.jsonl", resolved_event_lines)
     commands = read_jsonl_tail(run_output_dir / "commands.jsonl", resolved_event_lines)
     log_tail = tail_lines(run_output_dir / "run.log", resolved_log_lines) if (run_output_dir / "run.log").exists() else []
@@ -87,7 +89,7 @@ def analyze_latest_run_failure_tool(
         desktop_diagnostics=desktop_diagnostics,
     )
 
-    return {
+    analysis = {
         "ok": True,
         "plan_path": str(resolved_plan_path),
         "output_dir": str(run_output_dir),
@@ -123,6 +125,8 @@ def analyze_latest_run_failure_tool(
             "生成 patch.diff 前，先运行并校验 injected-plan。",
         ],
     }
+    analysis["diagnosis"] = diagnose_failure(analysis)
+    return analysis
 
 
 def last_event_error(events: list[dict[str, Any]]) -> str:
@@ -149,6 +153,7 @@ def detect_failed_step(events: list[dict[str, Any]], state: Any) -> dict[str, An
             continue
         return {
             "step": fields.get("step"),
+            "top_level_step": fields.get("top_level_step"),
             "action": fields.get("action"),
             "step_name": fields.get("step_name"),
             "error": fields.get("error"),
@@ -164,7 +169,7 @@ def detect_failed_step(events: list[dict[str, Any]], state: Any) -> dict[str, An
 def read_plan_step_context(plan_path: Path, failed_step: dict[str, Any] | None) -> dict[str, Any]:
     if not failed_step:
         return {}
-    step_number = failed_step.get("step")
+    step_number = failed_step.get("top_level_step") or failed_step.get("step")
     if not isinstance(step_number, int) or step_number <= 0:
         return {}
     document = read_json_if_exists(plan_path)
@@ -260,6 +265,7 @@ def collect_desktop_diagnostics(state_paths: list[str]) -> list[dict[str, Any]]:
             {
                 "path": str(path),
                 "step": payload.get("step"),
+                "desktop": payload.get("desktop"),
                 "action": payload.get("action", ""),
                 "step_name": payload.get("step_name", ""),
                 "error": payload.get("error", ""),

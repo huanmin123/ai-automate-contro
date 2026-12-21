@@ -21,17 +21,27 @@ class UserFacingError(Exception):
         return self.message
 
 
-def print_cli_error(error: BaseException, *, project_root: Path | None = None, surface: str = "ai") -> int:
+def print_cli_error(
+    error: BaseException, *, project_root: Path | None = None, surface: str = "ai", recovery_hint: str = "",
+) -> int:
     if isinstance(error, KeyboardInterrupt):
         print("已取消。", file=sys.stderr)
         return 130
 
     if isinstance(error, UserFacingError):
         _print_user_facing_error(error)
+        if recovery_hint:
+            print(recovery_hint, file=sys.stderr)
         return error.exit_code
 
     message = _exception_message(error)
     print(f"错误：{message}", file=sys.stderr)
+
+    if recovery_hint:
+        print(recovery_hint, file=sys.stderr)
+        if _debug_traceback_enabled() and not _is_external_ai_service_error(error):
+            traceback.print_exception(type(error), error, error.__traceback__)
+        return 1
 
     if _is_external_ai_service_error(error):
         return 1
@@ -49,7 +59,9 @@ def print_cli_error(error: BaseException, *, project_root: Path | None = None, s
     return 1
 
 
-def format_error_for_terminal(error: BaseException | object, *, project_root: Path | None = None) -> str:
+def format_error_for_terminal(
+    error: BaseException | object, *, project_root: Path | None = None, suggest_fix: bool = True,
+) -> str:
     if isinstance(error, KeyboardInterrupt):
         return "已取消。"
     if isinstance(error, UserFacingError):
@@ -58,12 +70,12 @@ def format_error_for_terminal(error: BaseException | object, *, project_root: Pa
         message = _exception_message(error)
         if _is_external_ai_service_error(error):
             return f"错误：{message}"
-        friendly = _friendly_text_error(message)
+        friendly = _friendly_text_error(message) if suggest_fix else None
         if friendly:
             lines = friendly
         else:
             lines = [f"错误：{message}"]
-        fix = _generic_fix_for(error, project_root=project_root, surface="ai")
+        fix = _generic_fix_for(error, project_root=project_root, surface="ai") if suggest_fix else ""
         if fix and not any(line.startswith("处理办法：") for line in lines):
             lines.append("处理办法：")
             lines.extend(f"  {line}" for line in _as_lines(fix))

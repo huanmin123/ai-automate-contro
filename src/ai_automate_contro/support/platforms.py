@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import platform
+from collections.abc import Mapping
+from typing import Any
 
 
 PLATFORM_ALIASES: dict[str, str] = {
@@ -44,6 +46,16 @@ def platform_lookup_keys(value: str | None) -> tuple[str, ...]:
         if key and key not in ordered:
             ordered.append(key)
     return tuple(ordered)
+
+
+def platform_override_key(overrides: Mapping[str, Any], platform_name: str) -> str | None:
+    for name in (*platform_lookup_keys(platform_name), "default"):
+        if name in overrides:
+            return name
+        for key in overrides:
+            if key.strip().lower() == name:
+                return key
+    return None
 
 
 def primary_modifier_for_platform(value: str | None = None) -> str:

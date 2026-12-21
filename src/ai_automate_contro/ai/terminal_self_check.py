@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import tempfile
 import threading
@@ -29,14 +28,13 @@ from ai_automate_contro.ai.image_attachments import (
     image_attachment_placeholder,
 )
 from ai_automate_contro.ai.compression_recall import read_compression_archive_tool
+from ai_automate_contro.ai.context_budget import ContextBudget
 from ai_automate_contro.ai.session_compression import archive_messages, redact_image_data_urls
 from ai_automate_contro.ai.session_store import (
     count_images_in_messages,
     list_ai_terminal_sessions,
     remove_ai_terminal_session_from_index,
-    resolve_active_ai_terminal_thread,
     resolve_ai_terminal_session,
-    set_active_ai_terminal_thread,
     session_index_path,
     update_ai_terminal_session_index,
 )
@@ -201,7 +199,6 @@ def self_check_ai_terminal_state(project_root: str | Path) -> dict[str, Any]:
         checks.append(_check_terminal_context_suffix_contract())
         checks.append(_check_terminal_context_updates_from_quality_review())
         checks.extend(_check_session_listing(human_message))
-        checks.append(_check_single_work_plan_lifecycle())
         checks.extend(_check_terminal_command_flow(storage_root, human_message))
         checks.extend(_check_terminal_input_widgets(attachment))
         checks.append(_check_terminal_streaming_output())
@@ -218,7 +215,6 @@ def self_check_ai_terminal_state(project_root: str | Path) -> dict[str, Any]:
         checks.append(_check_terminal_file_change_followup_events())
         checks.append(_check_terminal_plan_run_progress_output())
         checks.append(_check_missing_ai_config_is_user_facing(temp_dir))
-        checks.append(_check_diagnostic_terminal_keeps_active_thread(temp_dir))
         checks.append(_check_terminal_error_formatting(storage_root))
 
     return {
@@ -230,9 +226,12 @@ def self_check_ai_terminal_state(project_root: str | Path) -> dict[str, Any]:
 
 
 def _check_terminal_prompt_strategy() -> dict[str, Any]:
-    from ai_automate_contro.ai.prompts.terminal import build_system_prompt
+    from ai_automate_contro.ai.prompts.terminal import build_system_prompt, line_instructions
 
-    prompt = build_system_prompt()
+    core = build_system_prompt()
+    web = line_instructions(["browser"])
+    desktop = line_instructions(["desktop"])
+    prompt = "\n\n".join([core, web, desktop])
     required_fragments = [
         "开工前判断：",
         "目标、范围、目标 plan/URL/文件、输入数据、输出要求、登录权限和验收标准",
@@ -306,13 +305,16 @@ def _check_terminal_prompt_strategy() -> dict[str, Any]:
         "未覆盖测试和残余风险",
     ]
     missing = [fragment for fragment in required_fragments if fragment not in prompt]
+    for required, selected in (("网页 plan 创建规则：", web), ("桌面 plan 创建规则：", desktop)):
+        if required not in selected or prompt.count(required) != 1:
+            missing.append(required)
     section_order = [
         "你的职责：",
         "边界：",
         "开工前判断：",
         "执行循环：",
         "项目约定：",
-        "网页 plan 创建规则：",
+        "执行线取证和风险控制：",
         "工具使用：",
         "回答要求：",
     ]
@@ -607,11 +609,7 @@ def _check_terminal_context_suffix_contract() -> dict[str, Any]:
     positions = {field: context.find(field) for field in expected_order}
     order_ok = all(position >= 0 for position in positions.values()) and list(positions.values()) == sorted(positions.values())
     ignored_unknown = "ignored_dynamic_noise" not in context and "should not appear" not in context
-    guidance_ok = (
-        "active 工作计划期间" in context
-        and "不要新建第二份待办" in context
-        and "先读取压缩摘要" in context
-    )
+    guidance_ok = "优先使用这些上下文" in context and "先读取压缩摘要" in context
     work_plan_ok = (
         "当前可见工作计划" in context
         and "修复登录计划" in context
@@ -815,188 +813,6 @@ def _check_missing_ai_config_is_user_facing(temp_dir: Path) -> dict[str, Any]:
     )
 
 
-def _write_session_self_check_project_config(project_root: Path) -> None:
-    (project_root / "handbook").mkdir(parents=True, exist_ok=True)
-    plans_dir = project_root / "plans"
-    plans_dir.mkdir(parents=True, exist_ok=True)
-    (project_root / "plan.config").write_text(
-        json.dumps(
-            {
-                "handbook_path": "handbook",
-                "plan_roots": ["plans"],
-                "default_ai_config_dir": "plans",
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    (plans_dir / "config.json").write_text(
-        json.dumps(
-            {
-                "ai_services": {
-                    "default": {
-                        "provider": "openai-compatible",
-                        "api": "chat_completions",
-                        "base_url": "https://example.test/v1",
-                        "model": "self-check-model",
-                        "api_key_env": "AIC_AI_TERMINAL_SELF_CHECK_KEY",
-                        "timeout_seconds": 30,
-                    }
-                }
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-
-
-def _check_diagnostic_terminal_keeps_active_thread(temp_dir: Path) -> dict[str, Any]:
-    from ai_automate_contro.ai import terminal as terminal_module
-
-    project_root = temp_dir / "diagnostic-session-project"
-    fresh_root = temp_dir / "diagnostic-fresh-project"
-    _write_session_self_check_project_config(project_root)
-    _write_session_self_check_project_config(fresh_root)
-    previous_key = os.environ.get("AIC_AI_TERMINAL_SELF_CHECK_KEY")
-    os.environ["AIC_AI_TERMINAL_SELF_CHECK_KEY"] = "self-check-dummy-key"
-    checkpoint_path = project_root / ".keygen" / "ai-terminal-checkpoints.sqlite"
-    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(str(checkpoint_path), check_same_thread=False)
-    terminals: list[Any] = []
-    try:
-        checkpointer = SqliteSaver(connection)
-        _put_checkpoint(
-            checkpointer,
-            thread_id="user-active-thread",
-            checkpoint_id="0001",
-            messages=[HumanMessage(content="用户真实会话"), AIMessage(content="ok")],
-        )
-        _put_checkpoint(
-            checkpointer,
-            thread_id="persist-control-thread",
-            checkpoint_id="0002",
-            messages=[HumanMessage(content="对照线程"), AIMessage(content="ok")],
-        )
-        set_active_ai_terminal_thread(project_root, "user-active-thread")
-        diagnostic_terminal = terminal_module.AITerminal(
-            project_root,
-            thread_id="diagnostic-service-check",
-            durable_session=False,
-        )
-        terminals.append(diagnostic_terminal)
-        _put_checkpoint(
-            diagnostic_terminal.checkpointer,
-            thread_id="diagnostic-service-check",
-            checkpoint_id="0003",
-            messages=[HumanMessage(content="只回复 ok"), AIMessage(content="ok")],
-        )
-        diagnostic_terminal._sync_current_session_index()
-        active_after_diagnostic = resolve_active_ai_terminal_thread(
-            checkpointer,
-            project_root=project_root,
-        )
-        index_payload = json.loads(session_index_path(project_root).read_text(encoding="utf-8"))
-        indexed_threads = [
-            str(session.get("thread_id"))
-            for session in index_payload.get("sessions", [])
-            if isinstance(session, dict)
-        ]
-        cursor = connection.cursor()
-        cursor.execute("SELECT COUNT(*) FROM checkpoints WHERE thread_id = ?", ("diagnostic-service-check",))
-        diagnostic_rows = int(cursor.fetchone()[0])
-        fresh_checkpoint_path = fresh_root / ".keygen" / "ai-terminal-checkpoints.sqlite"
-        fresh_terminal = terminal_module.AITerminal(
-            fresh_root,
-            thread_id="fresh-diagnostic-check",
-            durable_session=False,
-        )
-        terminals.append(fresh_terminal)
-        _put_checkpoint(
-            fresh_terminal.checkpointer,
-            thread_id="fresh-diagnostic-check",
-            checkpoint_id="0001",
-            messages=[HumanMessage(content="只回复 ok"), AIMessage(content="ok")],
-        )
-        fresh_terminal._sync_current_session_index()
-        fresh_durable_db_existed = fresh_checkpoint_path.exists()
-        fresh_index_existed = session_index_path(fresh_root).exists()
-        fresh_checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-        fresh_connection = sqlite3.connect(str(fresh_checkpoint_path), check_same_thread=False)
-        try:
-            fresh_resolved = resolve_active_ai_terminal_thread(
-                SqliteSaver(fresh_connection),
-                project_root=fresh_root,
-            )
-        finally:
-            fresh_connection.close()
-        control_terminal = terminal_module.AITerminal(
-            project_root,
-            thread_id="persist-control-thread",
-            durable_session=True,
-        )
-        terminals.append(control_terminal)
-        active_after_control = resolve_active_ai_terminal_thread(
-            checkpointer,
-            project_root=project_root,
-        )
-        recorded_construction: list[dict[str, Any]] = []
-        original_terminal_class = terminal_module.AITerminal
-
-        class _RecordingTerminal(original_terminal_class):  # type: ignore[misc, valid-type]
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                recorded_construction.append(dict(kwargs))
-                raise RuntimeError("self-check 拦截：不发起真实服务请求")
-
-        terminal_module.AITerminal = _RecordingTerminal
-        try:
-            wiring_result = terminal_module.check_ai_terminal_service(
-                project_root,
-                service="default",
-                thread_id="diagnostic-wiring-thread",
-            )
-        finally:
-            terminal_module.AITerminal = original_terminal_class
-        wiring_flags = [entry.get("durable_session") for entry in recorded_construction]
-        return _self_check_result(
-            name="diagnostic_terminal_keeps_active_thread",
-            passed=(
-                active_after_diagnostic == "user-active-thread"
-                and "diagnostic-service-check" not in indexed_threads
-                and diagnostic_rows == 0
-                and not fresh_durable_db_existed
-                and not fresh_index_existed
-                and fresh_resolved == "default"
-                and active_after_control == "persist-control-thread"
-                and wiring_flags == [False]
-                and wiring_result.get("ok") is False
-            ),
-            detail={
-                "active_after_diagnostic": active_after_diagnostic,
-                "indexed_threads": indexed_threads,
-                "diagnostic_checkpoint_rows": diagnostic_rows,
-                "fresh_project_durable_db_existed": fresh_durable_db_existed,
-                "fresh_project_index_existed": fresh_index_existed,
-                "fresh_project_resolved_thread": fresh_resolved,
-                "active_after_control": active_after_control,
-                "service_check_wiring_flags": wiring_flags,
-                "service_check_error": str(wiring_result.get("error", ""))[:120],
-            },
-        )
-    finally:
-        for terminal in terminals:
-            try:
-                terminal._checkpoint_connection.close()
-            except Exception:
-                pass
-        connection.close()
-        if previous_key is None:
-            os.environ.pop("AIC_AI_TERMINAL_SELF_CHECK_KEY", None)
-        else:
-            os.environ["AIC_AI_TERMINAL_SELF_CHECK_KEY"] = previous_key
-
-
 def _check_terminal_error_formatting(project_root: Path) -> dict[str, Any]:
     from ai_automate_contro.ai.terminal import AITerminal, check_ai_terminal_service
 
@@ -1111,16 +927,6 @@ def _check_session_listing(human_message: HumanMessage) -> list[dict[str, Any]]:
             }
             update_ai_terminal_session_index(index_root, checkpointer, "alpha", context_state=quality_context)
             update_ai_terminal_session_index(index_root, checkpointer, "alpha")
-            set_active_ai_terminal_thread(index_root, "alpha")
-            restored_active_thread = resolve_active_ai_terminal_thread(
-                checkpointer,
-                project_root=index_root,
-            )
-            explicitly_requested_thread = resolve_active_ai_terminal_thread(
-                checkpointer,
-                project_root=index_root,
-                requested_thread_id="image-thread",
-            )
             indexed_sessions = list_ai_terminal_sessions(checkpointer, project_root=index_root, limit=10)
             indexed_resolved = resolve_ai_terminal_session(checkpointer, "alpha", project_root=index_root)
             indexed_alpha = next((session for session in indexed_sessions if session.thread_id == "alpha"), None)
@@ -1164,14 +970,6 @@ def _check_session_listing(human_message: HumanMessage) -> list[dict[str, Any]]:
                 },
             ),
             _self_check_result(
-                name="session_startup_restores_active_thread",
-                passed=restored_active_thread == "alpha" and explicitly_requested_thread == "image-thread",
-                detail={
-                    "restored_active_thread": restored_active_thread,
-                    "explicitly_requested_thread": explicitly_requested_thread,
-                },
-            ),
-            _self_check_result(
                 name="session_index_round_trip",
                 passed=(
                     index_exists_after_remove
@@ -1199,101 +997,6 @@ def _check_session_listing(human_message: HumanMessage) -> list[dict[str, Any]]:
         ]
     finally:
         connection.close()
-
-
-def _check_single_work_plan_lifecycle() -> dict[str, Any]:
-    from ai_automate_contro.ai.terminal import AITerminal
-    from ai_automate_contro.ai.terminal_context import work_plan_update_from_tool_result
-    from ai_automate_contro.ai.work_plan import validate_work_plan_transition
-
-    active_items = [
-        {"title": "读取已有上下文", "status": "completed"},
-        {"title": "继续当前计划", "status": "in_progress"},
-    ]
-    started = work_plan_update_from_tool_result(
-        "update_work_plan",
-        {"operation": "start", "items": active_items, "summary": "恢复已有计划"},
-        {"ok": True, "operation": "start", "items": active_items, "summary": "恢复已有计划"},
-    )
-    duplicate_start_error = ""
-    incomplete_complete_error = ""
-    reopened_completed_error = ""
-    try:
-        validate_work_plan_transition("active", operation="start", items=active_items)
-    except ValueError as error:
-        duplicate_start_error = str(error)
-    try:
-        validate_work_plan_transition("active", operation="complete", items=active_items)
-    except ValueError as error:
-        incomplete_complete_error = str(error)
-    completed_items = [{"title": "读取已有上下文", "status": "completed"}]
-    completed = work_plan_update_from_tool_result(
-        "update_work_plan",
-        {"operation": "complete", "items": completed_items, "summary": "完成计划"},
-        {"ok": True, "operation": "complete", "items": completed_items, "summary": "完成计划"},
-        {
-            "id": started.get("work_plan_id", ""),
-            "lifecycle": started.get("work_plan_lifecycle", ""),
-            "items": started.get("work_plan_items", []),
-            "summary": started.get("work_plan_summary", ""),
-        },
-    )
-    try:
-        validate_work_plan_transition("completed", operation="continue", items=completed_items)
-    except ValueError as error:
-        reopened_completed_error = str(error)
-    terminal = object.__new__(AITerminal)
-    terminal.context_updates = []
-    terminal.events = []
-    terminal.synced = 0
-    terminal._client_event_sink = terminal.events.append
-    terminal._update_context_state = lambda update: terminal.context_updates.append(update)
-    terminal._sync_current_session_index = lambda: setattr(terminal, "synced", terminal.synced + 1)
-    terminal._work_plan_state = lambda: {
-        "id": started.get("work_plan_id", ""),
-        "lifecycle": started.get("work_plan_lifecycle", ""),
-        "summary": started.get("work_plan_summary", ""),
-        "items": started.get("work_plan_items", []),
-    }
-    guidance = AITerminal._format_current_plan_guidance(terminal, "改为先读取上一轮的 plan")
-    continuation_result = {
-        "ok": True,
-        "operation": "continue",
-        "items": active_items,
-        "summary": "按引导继续",
-    }
-    AITerminal._after_tool_call(
-        terminal,
-        "update_work_plan",
-        {"operation": "continue", "items": active_items, "summary": "按引导继续"},
-        continuation_result,
-    )
-    runtime_continuation = terminal.context_updates[-1] if terminal.context_updates else {}
-    passed = (
-        started.get("work_plan_lifecycle") == "active"
-        and bool(started.get("work_plan_id"))
-        and "仍在进行中" in duplicate_start_error
-        and "所有待办项" in incomplete_complete_error
-        and "已经结束" in reopened_completed_error
-        and completed.get("work_plan_id") == started.get("work_plan_id")
-        and completed.get("work_plan_lifecycle") == "completed"
-        and runtime_continuation.get("work_plan_id") == started.get("work_plan_id")
-        and "用户对当前工作计划的引导" in guidance
-        and "改为先读取上一轮的 plan" in guidance
-    )
-    return _self_check_result(
-        name="terminal_keeps_one_work_plan_and_marks_guidance",
-        passed=passed,
-        detail={
-            "started": started,
-            "completed": completed,
-            "duplicate_start_error": duplicate_start_error,
-            "incomplete_complete_error": incomplete_complete_error,
-            "reopened_completed_error": reopened_completed_error,
-            "guidance": guidance,
-            "runtime_continuation": runtime_continuation,
-        },
-    )
 
 
 def _check_terminal_command_flow(project_root: Path, human_message: HumanMessage) -> list[dict[str, Any]]:
@@ -1379,36 +1082,35 @@ def _check_terminal_command_flow(project_root: Path, human_message: HumanMessage
             AITerminal.handle_input(terminal, " /status") is False
             and terminal.forwarded_messages[-1] == " /status"
         )
-        slash_path_message_ok = (
-            AITerminal.handle_input(terminal, "/Users/anminhu/Downloads/config.json 用这个配置测试") is False
-            and terminal.forwarded_messages[-1] == "/Users/anminhu/Downloads/config.json 用这个配置测试"
-        )
-        unknown_slash_message_ok = (
-            AITerminal.handle_input(terminal, "/unknown 用普通消息处理") is False
-            and terminal.forwarded_messages[-1] == "/unknown 用普通消息处理"
-        )
-        malformed_slash_message_ok = (
-            AITerminal.handle_input(terminal, "/键盘") is False
-            and terminal.forwarded_messages[-1] == "/键盘"
-        )
-        unknown_slash_not_handled = (
-            AITerminal._handle_slash_command(terminal, "/attach list") is False
-            and AITerminal._handle_slash_command(terminal, "/paste-image") is False
-            and AITerminal._handle_slash_command(terminal, "/run_context output/run") is False
-            and AITerminal._handle_slash_command(terminal, "/context") is False
-        )
-        removed_commands_not_handled = all(
-            AITerminal._handle_slash_command(terminal, removed_command) is False
-            for removed_command in (
-                "/ai hello",
-                "/compress",
-                "/exit",
-                "/help",
-                "/history",
-                "/keyboard",
-                "/pending",
+        bad_slash_format = AITerminal.handle_input(terminal, "/键盘") is False
+        bad_slash_error = terminal.errors[-1] if terminal.errors else ""
+        slash_attach_unknown = AITerminal._handle_slash_command(terminal, "/attach list") is True
+        slash_attach_error = terminal.errors[-1] if terminal.errors else ""
+        slash_paste_unknown = AITerminal._handle_slash_command(terminal, "/paste-image") is True
+        slash_paste_error = terminal.errors[-1] if terminal.errors else ""
+        slash_run_context_unknown = AITerminal._handle_slash_command(terminal, "/run_context output/run") is True
+        slash_run_context_error = terminal.errors[-1] if terminal.errors else ""
+        slash_context_unknown = AITerminal._handle_slash_command(terminal, "/context") is True
+        slash_context_error = terminal.errors[-1] if terminal.errors else ""
+        removed_command_errors: dict[str, str] = {}
+        removed_commands_unknown = True
+        removed_command_expectations = {
+            "/ai hello": "/ai",
+            "/compress": "/compress",
+            "/exit": "/exit",
+            "/help": "/help",
+            "/history": "/history",
+            "/keyboard": "/keyboard",
+            "/pending": "/pending",
+        }
+        for removed_command, expected_name in removed_command_expectations.items():
+            handled = AITerminal._handle_slash_command(terminal, removed_command)
+            removed_command_errors[removed_command] = terminal.errors[-1] if terminal.errors else ""
+            removed_commands_unknown = (
+                removed_commands_unknown
+                and handled is True
+                and f"未知 AI 会话命令：{expected_name}" in removed_command_errors[removed_command]
             )
-        )
         image_surface_ok = (
             "attach list" not in backend_command_text
             and "plan" in backend_command_names
@@ -1436,11 +1138,17 @@ def _check_terminal_command_flow(project_root: Path, human_message: HumanMessage
             and plain_status_message_ok
             and mid_slash_message_ok
             and leading_space_message_ok
-            and slash_path_message_ok
-            and unknown_slash_message_ok
-            and malformed_slash_message_ok
-            and unknown_slash_not_handled
-            and removed_commands_not_handled
+            and bad_slash_format
+            and "命令名必须以英文字母开头" in bad_slash_error
+            and slash_attach_unknown
+            and "未知 AI 会话命令：/attach" in slash_attach_error
+            and slash_paste_unknown
+            and "未知 AI 会话命令：/paste-image" in slash_paste_error
+            and slash_run_context_unknown
+            and "未知 AI 会话命令：/run_context" in slash_run_context_error
+            and slash_context_unknown
+            and "未知 AI 会话命令：/context" in slash_context_error
+            and removed_commands_unknown
         )
 
         busy_guard_ok, busy_guard_detail = _check_busy_command_guard()
@@ -1510,11 +1218,12 @@ def _check_terminal_command_flow(project_root: Path, human_message: HumanMessage
                     "backend_mentions_plan": "plan" in backend_command_names,
                     "plan_empty_text": plan_empty_text,
                     "plain_status_messages": terminal.forwarded_messages,
-                    "slash_path_message_ok": slash_path_message_ok,
-                    "unknown_slash_message_ok": unknown_slash_message_ok,
-                    "malformed_slash_message_ok": malformed_slash_message_ok,
-                    "unknown_slash_not_handled": unknown_slash_not_handled,
-                    "removed_commands_not_handled": removed_commands_not_handled,
+                    "bad_slash_error": bad_slash_error,
+                    "slash_attach_error": slash_attach_error,
+                    "slash_paste_error": slash_paste_error,
+                    "slash_run_context_error": slash_run_context_error,
+                    "slash_context_error": slash_context_error,
+                    "removed_command_errors": removed_command_errors,
                 },
             ),
             _self_check_result(
@@ -1739,6 +1448,9 @@ def _check_terminal_structured_event_stream() -> dict[str, Any]:
     terminal.config = type("Config", (), {"service_name": "self-check"})()
     terminal.model_name = "fake-model"
     terminal.thread_id = "event-thread"
+    terminal.context_budget = ContextBudget()
+    terminal._request_budgets = {}
+    terminal.graph_recursion_limit = 128
     terminal._pending_attachments = []
     terminal._last_error = ""
     terminal.events = []
@@ -1826,7 +1538,6 @@ def _check_ai_ask_once_emits_jsonl_ready_events() -> dict[str, Any]:
     terminal._prepare_input_attachments = lambda text: (text, [])
     terminal._sync_current_session_index = lambda: None
     terminal._context_state = lambda: {"current_plan_path": "plans/demo/plan.json"}
-    terminal._work_plan_state = lambda: {"id": "", "lifecycle": "", "summary": "", "items": []}
     terminal.client_status_snapshot = lambda: {
         "thread_id": terminal.thread_id,
         "busy": False,
@@ -1988,6 +1699,7 @@ def _check_ai_mode_manual_confirmation_dialog() -> dict[str, Any]:
     terminal.events = []
     terminal._client_event_sink = terminal.events.append
     terminal.project_root = Path(".").resolve()
+    terminal.context_budget = ContextBudget()
     terminal.model = SimpleNamespace(invoke=lambda messages: AIMessage(content='{"decision":"approve"}'))
     terminal._ai_confirmation_lock = __import__("threading").Lock()
     terminal._ai_confirmation = None
@@ -2059,6 +1771,7 @@ def _check_ai_active_turn_input_classifier_routes_feedback() -> dict[str, Any]:
         ]
     )
     terminal = object.__new__(AITerminal)
+    terminal.context_budget = ContextBudget()
     terminal.model = SimpleNamespace(invoke=lambda messages: next(responses))
     terminal._ai_confirmation_lock = threading.Lock()
     terminal._ai_confirmation = AIConfirmationWait(prompt="请确认浏览器状态。", wait_type="manual_confirm")
@@ -2281,20 +1994,18 @@ def _check_terminal_tool_progress_output() -> dict[str, Any]:
 
 
 def _check_terminal_work_plan_events() -> dict[str, Any]:
+    from types import SimpleNamespace
+
+    from langchain_core.messages import AIMessage, ToolMessage
+
     from ai_automate_contro.ai.terminal import AITerminal
 
     terminal = object.__new__(AITerminal)
     terminal.events = []
-    terminal.context_updates = []
-    terminal.synced = 0
     terminal._client_event_sink = terminal.events.append
-    terminal._update_context_state = lambda update: terminal.context_updates.append(update)
-    terminal._sync_current_session_index = lambda: setattr(terminal, "synced", terminal.synced + 1)
-    terminal._work_plan_state = lambda: {"id": "", "lifecycle": "", "summary": "", "items": []}
 
     result = {
         "ok": True,
-        "operation": "start",
         "summary": "创建真实网站 plan",
         "items": [
             {"title": "探测入口页面", "status": "completed"},
@@ -2305,12 +2016,10 @@ def _check_terminal_work_plan_events() -> dict[str, Any]:
         "completed": 1,
         "active": "运行可见浏览器探索",
     }
-    AITerminal._after_tool_call(
-        terminal,
-        "update_work_plan",
-        {"operation": "start", "summary": "创建真实网站 plan", "items": result["items"]},
-        result,
-    )
+    call = {"name": "update_work_plan", "args": result, "id": "plan-test"}
+    request = SimpleNamespace(tool_call=call, state={"messages": [AIMessage(content="", tool_calls=[call])]})
+    message = ToolMessage(content=json.dumps(result), name=call["name"], tool_call_id=call["id"])
+    update = terminal._call_work_plan_tool(request, lambda _: message).update
 
     tool_events = [event for event in terminal.events if event.kind in {"tool_started", "tool_finished"}]
     plan_events = [event for event in terminal.events if event.kind == "work_plan_updated"]
@@ -2324,9 +2033,9 @@ def _check_terminal_work_plan_events() -> dict[str, Any]:
         and plan_events[0].data.get("summary") == "创建真实网站 plan"
         and plan_events[0].data.get("items", [])[1].get("status") == "in_progress"
         and "当前工作计划：1/3 完成" in plan_events[0].text
-        and terminal.context_updates
-        and terminal.context_updates[-1]["work_plan_items"][1]["title"] == "运行可见浏览器探索"
-        and terminal.synced == 1
+        and update["messages"] == [message]
+        and update["work_plan_items"] == result["items"]
+        and update["work_plan_summary"] == result["summary"]
     )
     return _self_check_result(
         name="terminal_work_plan_updates_are_structured_events",
@@ -2336,8 +2045,7 @@ def _check_terminal_work_plan_events() -> dict[str, Any]:
                 {"kind": event.kind, "title": event.title, "text": event.text, "data": event.data}
                 for event in terminal.events
             ],
-            "context_updates": terminal.context_updates,
-            "synced": terminal.synced,
+            "work_plan_items": update["work_plan_items"],
         },
     )
 
@@ -2794,6 +2502,8 @@ class _FakeTerminal(AITerminalCommandsMixin):
             service_name="default",
             service_config={"model": "fake-model", "api_key": "test-api-key"},
         )
+        self.context_budget = ContextBudget()
+        self._request_budgets = {}
         self.model_name = "fake-model"
         self.graph_recursion_limit = 128
         self.thread_id = "alpha"

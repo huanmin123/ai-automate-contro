@@ -2,13 +2,23 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from collections.abc import AsyncIterator
+import logging
+from collections.abc import AsyncIterator, Callable
+from contextvars import copy_context
+from importlib import import_module
 from pathlib import Path
-from typing import Any, Protocol
+from threading import Event, Lock, Thread
+from typing import TYPE_CHECKING, Any, Protocol
 
 from ai_automate_contro.ai.terminal_events import AITerminalEvent
 from ai_automate_contro.app.errors import format_error_for_terminal
+from ai_automate_contro.client.commands import is_verify_command
 from ai_automate_contro.client.events import ClientEvent
+
+
+if TYPE_CHECKING:
+    from ai_automate_contro.ai.image_attachments import ImageAttachment
+    from ai_automate_contro.ai.session_store import AITerminalSessionSummary
 
 
 INTERRUPT_GRACE_SECONDS = 1.0
@@ -18,6 +28,9 @@ ACTIVE_TURN_INPUT_INTENTS = {CONFIRM_CURRENT_WAIT, FEEDBACK_OR_CORRECTION}
 
 
 class AgentClientBackend(Protocol):
+    async def list_sessions(self) -> list[AITerminalSessionSummary]:
+        """Read the local session catalog without starting a model."""
+
     async def stream(self, message: str) -> AsyncIterator[ClientEvent]:
         """Yield UI-safe events for one user message."""
 
@@ -30,8 +43,8 @@ class AgentClientBackend(Protocol):
     async def classify_active_turn_input(self, message: str, *, context: dict[str, Any] | None = None) -> str:
         """Classify whether busy-turn input confirms the wait or corrects the task."""
 
-    async def attach_clipboard_images(self) -> list[str]:
-        """Attach images from the clipboard and return placeholders to insert in the composer."""
+    async def prepare_clipboard_images(self, check_source: Callable[[], None]) -> Callable[[], list[str]]:
+        """Read images off the UI thread and return a synchronous registration step."""
 
     async def status_snapshot(self) -> dict[str, Any]:
         """Return a small UI-safe status snapshot for the client chrome."""
@@ -52,26 +65,24 @@ class FakeAgentBackend:
     def __init__(self, *, response: str | None = None, delay: float = 0.0) -> None:
         self.response = response or "你好，我在。\n\n我可以帮你创建、运行、校验和调试 plan。"
         self.delay = delay
-        self._context_state: dict[str, Any] = {}
+
+    async def list_sessions(self) -> list[AITerminalSessionSummary]:
+        return []
 
     async def stream(self, message: str) -> AsyncIterator[ClientEvent]:
         yield ClientEvent("status", text="正在处理")
         if "计划" in message or "todo" in message.lower():
-            self._context_state = {
-                "work_plan_summary": "演示复杂任务计划",
-                "work_plan_items": [
-                    {"title": "确认目标", "status": "completed"},
-                    {"title": "检查工具输出", "status": "in_progress"},
-                    {"title": "总结结果", "status": "pending"},
-                ],
-            }
-            yield ClientEvent("activity", text="更新工作计划", data={"category": "plan", "phase": "done"})
+            yield ClientEvent("activity", text="更新工作计划", data={"category": "plan", "phase": "done", "source_kind": "work_plan_updated"})
             yield ClientEvent(
                 "work_plan_updated",
                 text="当前工作计划：0/3 完成",
                 data={
                     "summary": "演示复杂任务计划",
-                    "items": self._context_state["work_plan_items"],
+                    "items": [
+                        {"title": "确认目标", "status": "completed"},
+                        {"title": "检查工具输出", "status": "in_progress"},
+                        {"title": "总结结果", "status": "pending"},
+                    ],
                 },
             )
         if "工具" in message or "weather" in message.lower() or "天气" in message:
@@ -109,6 +120,11 @@ class FakeAgentBackend:
     async def classify_active_turn_input(self, message: str, *, context: dict[str, Any] | None = None) -> str:
         return FEEDBACK_OR_CORRECTION
 
+    async def prepare_clipboard_images(self, check_source: Callable[[], None]) -> Callable[[], list[str]]:
+        check_source()
+        placeholders = await self.attach_clipboard_images()
+        return lambda: placeholders
+
     async def attach_clipboard_images(self) -> list[str]:
         return []
 
@@ -117,7 +133,7 @@ class FakeAgentBackend:
             "thread_id": "fake",
             "busy": False,
             "pending_approval": False,
-            "context_state": copy.deepcopy(self._context_state),
+            "context_state": {},
         }
 
     async def check_service(self, message: str = "只回复 ok") -> dict[str, Any]:
@@ -137,30 +153,75 @@ class FakeAgentBackend:
 class AITerminalBackend:
     """Event backend that feeds the Textual client from the LangGraph AI runtime."""
 
-    def __init__(self, project_root: Path, *, service: str = "default", thread_id: str = "") -> None:
+    def __init__(self, project_root: Path, *, service: str = "default", thread_id: str = "default") -> None:
         self.project_root = project_root
         self.service = service
         self._base_thread_id = thread_id
         self.thread_id = thread_id
         self._terminal: Any | None = None
+        self._terminal_init_lock = Lock()
+        self._preload_started = False
+        self._staged_images: list[ImageAttachment] = []
         self._active_queue: asyncio.Queue[ClientEvent | None] | None = None
         self._active_worker: asyncio.Task[None] | None = None
-        self._turn_interrupted = False
+        self._verification_stop: Event | None = None
+        self._closing_task: asyncio.Task[None] | None = None
+        self._turn_stop: Event | None = None
+        self._turn_started = False
+        self._status_reads: dict[asyncio.Future, Any] = {}
         self._retired_terminals: set[int] = set()
         self._retired_workers: set[asyncio.Task[Any]] = set()
         self._needs_intervention_fork = False
         self._thread_fork_count = 0
         self._last_stable_state: dict[str, Any] | None = None
         self._fork_seed_state: dict[str, Any] | None = None
-        self._last_status_snapshot: dict[str, Any] | None = None
+
+    def prepare_first_request(self) -> None:
+        """Start imports once from the UI thread. Leave all resources to the first turn."""
+        if self._preload_started or self._terminal is not None or self._closing_task is not None:
+            return
+        self._preload_started = True
+
+        def preload() -> None:
+            try:
+                # The normal import in _require_terminal waits for this module or
+                # retries a failed import, without blocking the UI or close().
+                import_module("ai_automate_contro.ai.terminal")
+            except Exception:
+                logging.getLogger(__name__).debug("Terminal preload failed", exc_info=True)
+
+        try:
+            Thread(target=preload, name="ai-terminal-import", daemon=True).start()
+        except RuntimeError:
+            logging.getLogger(__name__).debug("Could not start terminal preload", exc_info=True)
+
+    async def list_sessions(self) -> list[AITerminalSessionSummary]:
+        def read() -> list[AITerminalSessionSummary]:
+            from langgraph.checkpoint.sqlite import SqliteSaver
+
+            from ai_automate_contro.ai.session_store import SESSION_LIST_LIMIT_MAX, list_ai_terminal_sessions
+
+            # A dismissed picker may finish reading after another turn starts.
+            # Keep its connection independent of the live terminal's lifecycle.
+            path = self.project_root / ".keygen" / "ai-terminal-checkpoints.sqlite"
+            with SqliteSaver.from_conn_string(str(path) if path.is_file() else ":memory:") as saver:
+                return list_ai_terminal_sessions(saver, project_root=self.project_root, limit=SESSION_LIST_LIMIT_MAX)
+
+        return await asyncio.to_thread(read)
 
     async def stream(self, message: str) -> AsyncIterator[ClientEvent]:
-        await self._prepare_interrupted_terminal_for_next_turn()
+        if self._closing_task is not None:
+            return
+        verification = is_verify_command(message)
+        stop = Event()
+        self._turn_stop = None if verification else stop
+        self._verification_stop = stop if verification else None
+        completed = False
 
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[ClientEvent | None] = asyncio.Queue()
         self._active_queue = queue
-        self._turn_interrupted = False
+        self._turn_started = False
 
         def emit(event: ClientEvent) -> None:
             loop.call_soon_threadsafe(queue.put_nowait, event)
@@ -168,22 +229,15 @@ class AITerminalBackend:
         def run_turn() -> None:
             terminal: Any | None = None
             try:
+                if not verification and stop.is_set():
+                    return
                 terminal = self._require_terminal()
                 self._last_stable_state = _terminal_state_snapshot(terminal)
-
-                def emit_terminal_event(event: AITerminalEvent) -> None:
-                    # Refresh the fork seed after graph-backed state has been
-                    # committed, so an intervention continues the latest plan
-                    # and context rather than the turn's initial snapshot.
-                    if event.kind in {"context_updated", "work_plan_updated", "tool_finished"}:
-                        stable_state = _terminal_state_snapshot(terminal)
-                        if stable_state is not None:
-                            self._last_stable_state = stable_state
-                    if event.kind == "context_updated":
-                        self._last_status_snapshot = copy.deepcopy(dict(event.data))
-                    emit(_client_event_from_terminal_event(event))
-
-                terminal.run_event_turn(message, emit_terminal_event)
+                self._turn_started = True
+                if not verification and stop.is_set():
+                    return
+                options = {"verification_stop": stop} if verification else {"turn_stop": stop}
+                terminal.run_event_turn(message, lambda event: emit(_client_event_from_terminal_event(event)), **options)
             except SystemExit:
                 emit(ClientEvent("exit_requested", text="已收到退出命令。"))
             except Exception as error:
@@ -192,39 +246,81 @@ class AITerminalBackend:
                 else:
                     error_text = format_error_for_terminal(error, project_root=self.project_root)
                 emit(ClientEvent("error", text=error_text))
-            finally:
-                if terminal is not None and not self._turn_interrupted:
-                    self._last_stable_state = _terminal_state_snapshot(terminal)
-                loop.call_soon_threadsafe(queue.put_nowait, None)
 
-        worker = asyncio.create_task(asyncio.to_thread(run_turn))
+        async def run_worker() -> None:
+            try:
+                await self._prepare_interrupted_terminal_for_next_turn()
+                await asyncio.to_thread(run_turn)
+            finally:
+                queue.put_nowait(None)
+
+        worker = asyncio.create_task(run_worker())
         self._active_worker = worker
         try:
             yield ClientEvent("status", text="正在处理")
             while True:
                 event = await queue.get()
                 if event is None:
+                    completed = True
                     break
                 yield event
         finally:
-            if self._turn_interrupted and not worker.done():
-                self._retire_active_terminal(worker)
-                worker.add_done_callback(_consume_task_exception)
-            else:
-                await worker
-            self._active_queue = None
+            # Esc may have handed ownership to a new turn while this generator was suspended.
             if self._active_worker is worker:
-                self._active_worker = None
-            self._turn_interrupted = False
+                try:
+                    if not completed:
+                        await self.close()
+                    await asyncio.shield(worker)
+                finally:
+                    self._clear_active_worker(worker)
+
+    def _clear_active_worker(self, worker: asyncio.Task[None]) -> None:
+        if self._active_worker is worker:
+            self._active_queue = None
+            self._active_worker = None
+            self._verification_stop = None
+            self._turn_stop = None
+
+    def _stop_verification(self) -> None:
+        if self._verification_stop is not None:
+            self._verification_stop.set()
+            if self._terminal is not None:
+                self._terminal.cancel_verification()
+
+    def _stop_agent_turn(self) -> bool:
+        if self._turn_stop is not None:
+            self._turn_stop.set()
+        return self._terminal is not None and self._terminal._cancel_agent_turn()
 
     async def close(self) -> None:
+        if self._closing_task is None:
+            if self._verification_stop is not None:
+                self._stop_verification()
+            elif self._turn_stop is not None:
+                self._stop_agent_turn()
+            self._closing_task = asyncio.create_task(self._finish_close(self._active_worker))
+        await asyncio.shield(self._closing_task)
+
+    async def _finish_close(self, worker) -> None:
+        if worker is not None:
+            await asyncio.shield(worker)
         if self._terminal is not None:
+            reads = self._reads_for(self._terminal)
+            if reads:
+                await asyncio.wait(reads)
             self._terminal.close()
             self._terminal = None
 
     async def submit_during_turn(self, message: str) -> bool:
+        if message == "/verify cancel" and self._verification_stop is not None:
+            self._stop_verification()
+            return True
         terminal = self._terminal
-        if terminal is None or not terminal.can_handle_input_during_turn(message):
+        if terminal is None:
+            return False
+        if is_verify_command(message):
+            return message == "/verify cancel" and await asyncio.to_thread(terminal.cancel_verification)
+        if not terminal.can_handle_input_during_turn(message):
             return False
         if hasattr(terminal, "submit_ai_confirmation_reply"):
             confirmation = getattr(terminal, "_current_ai_confirmation", lambda: None)()
@@ -268,15 +364,53 @@ class AITerminalBackend:
                 return intent
         return _fallback_active_turn_input_intent(message)
 
-    async def attach_clipboard_images(self) -> list[str]:
-        def attach() -> list[str]:
-            terminal = self._require_terminal()
-            return terminal.attach_clipboard_images()
+    async def prepare_clipboard_images(self, check_source: Callable[[], None]) -> Callable[[], list[str]]:
+        terminal = self._terminal
+        check_source()
+        if terminal is not None:
+            register = await asyncio.to_thread(terminal.prepare_clipboard_images)
+        else:
+            from ai_automate_contro.ai.image_attachments import attach_clipboard_images, register_image_attachments
 
-        return await asyncio.to_thread(attach)
+            # After Esc the retired terminal still owns its thread. Stage the image
+            # in the next thread's directory without starting a graph or a model.
+            thread_id = self._staging_thread_id()
+            images = await asyncio.to_thread(
+                attach_clipboard_images, self.project_root, thread_id, pending_count=len(self._staged_images),
+            )
+
+            def register() -> list[str]:
+                if thread_id != self._staging_thread_id():
+                    return []
+                return register_image_attachments(self._staged_images, images)
+
+        def commit() -> list[str]:
+            if self._terminal is not terminal or self._closing_task is not None or self._active_worker is not None:
+                return []
+            return register()
+
+        return commit
 
     async def status_snapshot(self) -> dict[str, Any]:
-        return await asyncio.to_thread(self._status_snapshot_sync)
+        terminal = self._terminal
+        if terminal is None or self._closing_task is not None:
+            return self._status_snapshot_sync(None)
+
+        # Cancelling the UI waiter does not stop the thread using the checkpoint.
+        # Bind the terminal before submission, even if the executor is busy.
+        loop = asyncio.get_running_loop()
+        read = loop.run_in_executor(None, copy_context().run, self._status_snapshot_sync, terminal)
+        self._status_reads[read] = terminal
+        read.add_done_callback(self._status_read_done)
+        return await asyncio.shield(read)
+
+    def _status_read_done(self, read: asyncio.Future) -> None:
+        del self._status_reads[read]
+        if not read.cancelled():
+            read.exception()  # A cancelled waiter may no longer be there to retrieve it.
+
+    def _reads_for(self, terminal: Any) -> set[asyncio.Future]:
+        return {read for read, owner in self._status_reads.items() if owner is terminal and not read.done()}
 
     async def check_service(self, message: str = "只回复 ok") -> dict[str, Any]:
         from ai_automate_contro.ai.terminal import check_ai_terminal_service
@@ -290,36 +424,42 @@ class AITerminalBackend:
         )
 
     async def interrupt(self) -> ClientEvent:
-        terminal_cancelled = False
-        terminal = self._terminal
-        if terminal is not None:
-            terminal_cancelled = await asyncio.to_thread(terminal._cancel_agent_turn)
-            latest_state = await asyncio.to_thread(_terminal_state_snapshot, terminal)
-            if latest_state is not None:
-                self._last_stable_state = latest_state
-        self._turn_interrupted = True
+        worker = self._active_worker
         queue = self._active_queue
+        self._stop_verification()
+        terminal_cancelled = self._stop_agent_turn()
+        if worker is not None:
+            # Terminal initialization and checkpoint capture still own backend state.
+            if self._verification_stop is not None or not self._turn_started:
+                await asyncio.shield(worker)
+            elif not worker.done():
+                self._retire_active_terminal(worker)
+                self._needs_intervention_fork = True
+            self._clear_active_worker(worker)
         if queue is not None:
             queue.put_nowait(None)
-        worker = self._active_worker
-        if worker is not None and not worker.done():
-            self._retire_active_terminal(worker)
-            self._needs_intervention_fork = True
         if terminal_cancelled:
-            return ClientEvent("interrupted", text="已中断当前 AI 回复。旧请求如果稍后返回，会被隔离，避免污染新会话。")
+            return ClientEvent("interrupted", text="已中断当前 AI 回复。")
         return ClientEvent("interrupted", text="已请求中断当前任务。")
 
     def _require_terminal(self) -> Any:
-        if self._terminal is None:
-            from ai_automate_contro.ai.terminal import AITerminal
+        with self._terminal_init_lock:
+            if self._terminal is None:
+                from ai_automate_contro.ai.terminal import AITerminal
 
-            self._terminal = AITerminal(self.project_root, service=self.service, thread_id=self.thread_id)
-            self.thread_id = str(getattr(self._terminal, "thread_id", self.thread_id) or self.thread_id)
-            seed_state = self._fork_seed_state
-            self._fork_seed_state = None
-            if seed_state is not None:
-                self._terminal.graph.update_state(self._terminal._graph_config(), copy.deepcopy(seed_state))
-        return self._terminal
+                terminal = AITerminal(self.project_root, service=self.service, thread_id=self.thread_id)
+                try:
+                    if self._fork_seed_state is not None:
+                        terminal.graph.update_state(terminal._graph_config(), copy.deepcopy(self._fork_seed_state))
+                    if self._staged_images:
+                        terminal.register_clipboard_images(self._staged_images)
+                except Exception:
+                    _close_terminal_quietly(terminal)
+                    raise
+                self._fork_seed_state = None
+                self._terminal = terminal
+                self._staged_images = []
+            return self._terminal
 
     def _retire_active_terminal(self, worker: asyncio.Task[Any] | None = None) -> None:
         terminal = self._terminal
@@ -330,22 +470,26 @@ class AITerminalBackend:
             return
         self._retired_terminals.add(terminal_id)
         self._terminal = None
-        if worker is None:
+        pending = self._reads_for(terminal)
+        if worker is not None:
+            self._retired_workers.add(worker)
+            pending.add(worker)
+
+        def close_when_done(task: asyncio.Future) -> None:
+            if task is worker:
+                self._retired_workers.discard(worker)
+                if not task.cancelled():
+                    task.exception()
+            pending.discard(task)
+            if not pending:
+                _close_terminal_quietly(terminal)
+                self._retired_terminals.discard(terminal_id)
+
+        if not pending:
             _close_terminal_quietly(terminal)
             self._retired_terminals.discard(terminal_id)
-            return
-        self._retired_workers.add(worker)
-
-        def close_when_done(task: asyncio.Task[Any]) -> None:
-            try:
-                task.result()
-            except BaseException:
-                pass
-            _close_terminal_quietly(terminal)
-            self._retired_terminals.discard(terminal_id)
-            self._retired_workers.discard(task)
-
-        worker.add_done_callback(close_when_done)
+        for task in pending:
+            task.add_done_callback(close_when_done)
 
     async def _prepare_interrupted_terminal_for_next_turn(self) -> None:
         if not self._needs_intervention_fork:
@@ -356,38 +500,30 @@ class AITerminalBackend:
         self._fork_thread_for_intervention()
         self._needs_intervention_fork = False
 
+    def _staging_thread_id(self) -> str:
+        if self._needs_intervention_fork:
+            return f"{self._base_thread_id}-intervention-{self._thread_fork_count + 1}"
+        return self.thread_id
+
     def _fork_thread_for_intervention(self) -> None:
-        parent_terminal = self._terminal
-        latest_state = _terminal_state_snapshot(parent_terminal) if parent_terminal is not None else None
-        if latest_state is not None:
-            self._last_stable_state = latest_state
+        self.thread_id = self._staging_thread_id()
         self._thread_fork_count += 1
-        parent_thread_id = str(
-            getattr(parent_terminal, "thread_id", "")
-            or self.thread_id
-            or self._base_thread_id
-            or "default"
-        )
-        self.thread_id = f"{parent_thread_id}-intervention-{self._thread_fork_count}"
         self._fork_seed_state = copy.deepcopy(self._last_stable_state or {})
         self._terminal = None
 
-    def _status_snapshot_sync(self) -> dict[str, Any]:
-        if self._terminal is None and self._needs_intervention_fork:
-            # The interrupted worker may still be closing its terminal. Return
-            # the last committed UI snapshot without opening a second terminal
-            # on the parent thread; the next stream will create the fork.
-            if self._last_status_snapshot is not None:
-                snapshot = copy.deepcopy(self._last_status_snapshot)
-                snapshot["thread_id"] = self.thread_id
-                snapshot["busy"] = False
-                return snapshot
-            return {"thread_id": self.thread_id, "service": self.service, "busy": False}
-        terminal = self._terminal or self._require_terminal()
-        terminal_data = dict(terminal.client_status_snapshot())
-        resolved_thread_id = str(terminal_data.get("thread_id") or "").strip()
-        if resolved_thread_id:
-            self.thread_id = resolved_thread_id
+    def _status_snapshot_sync(self, terminal: Any | None) -> dict[str, Any]:
+        terminal_data: dict[str, Any] = {}
+        staged = self._staged_images
+        if terminal is not None:
+            terminal_data = dict(terminal.client_status_snapshot())
+        elif self.thread_id or staged:
+            terminal_data = {
+                "thread_id": self.thread_id,
+                "service": self.service,
+                "estimated_tokens": None,
+                "pending_attachments": len(staged),
+                "pending_image_files": [item.to_dict() for item in staged],
+            }
         return terminal_data
 
     def _try_require_terminal(self) -> Any | None:
@@ -395,9 +531,6 @@ class AITerminalBackend:
             return self._require_terminal()
         except Exception:
             return None
-
-    def _context_event(self) -> ClientEvent:
-        return ClientEvent("context_updated", data=self._status_snapshot_sync())
 
 
 def _client_event_from_terminal_event(event: AITerminalEvent) -> ClientEvent:
@@ -484,13 +617,6 @@ def _activity_phase_from_text(text: str) -> str:
     if "完成" in lowered or "结束" in lowered or "finished" in lowered:
         return "done"
     return "start"
-
-
-def _consume_task_exception(task: asyncio.Task[Any]) -> None:
-    try:
-        task.result()
-    except BaseException:
-        return
 
 
 def _close_terminal_quietly(terminal: Any) -> None:

@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>分页订单</title>
+<table>
+  <thead><tr><th>订单号</th><th>城市</th></tr></thead>
+  <tbody><tr><td>A01</td><td>杭州</td></tr><tr><td>A02</td><td>南京</td></tr></tbody>
+</table>
+<button id="next">下一页</button>
+<script>
+const next = document.querySelector('#next');
+next.onclick = () => {
+  next.disabled = true;
+  const body = document.querySelector('tbody');
+  body.replaceChildren();
+  setTimeout(() => {
+    body.innerHTML = '<tr><td>A03</td><td>北京</td></tr>';
+  }, 350);
+};
+</script>
+</html>

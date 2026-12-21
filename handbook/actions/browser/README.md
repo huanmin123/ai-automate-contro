@@ -38,6 +38,8 @@
 
 ## 最小示例
 
+下面的流程在写出标题后主动关闭会话。如果要在步骤完成后验收当前页面，省略最后的 `close_browser`，让执行器在验收后自动清理。详见[会话何时关闭](./open_browser.md#会话何时关闭)。
+
 ```json
 {
   "automation_type": "browser",

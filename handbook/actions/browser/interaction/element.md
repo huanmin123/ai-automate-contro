@@ -19,7 +19,9 @@
 - 页面结构不稳定时先用 `inspect_web_page`、`extract type=aria_snapshot`、`extract type=frames` 或 headed 探索确认 locator。最终 plan 不能只凭用户描述猜 selector。
 - 多个元素命中时，先缩小 locator、补充容器 selector、补充 `role/name` 或进入正确 iframe；`index` 只适合同类列表有稳定排序的场景，不适合作为长期兜底。
 - 输入框优先使用 `type=fill`，下拉框优先使用 `type=select`，上传文件优先使用 `type=set_files`。只有需要模拟逐字输入、组合键、滚动、拖拽或页面级鼠标时才用 [input](./input.md)。
-- 点击前如果页面存在异步加载，先用 `wait type=selector/element_state/text/function` 等目标可见、可用或业务状态就绪。点击后用 `wait`、`assert` 或 `extract` 验证结果，不要只加固定等待。
+- 先完成解锁控件的前置操作。例如先勾选同意条款，再点提交。页面若需用户操作才解除禁用，单纯等待会超时。
+- 默认情况下，`click` 会自动等待目标可见、稳定、可接收事件且已启用（`enabled`）。`fill` 会自动等待目标可见、已启用且可编辑（`editable`）。只读输入框即使可见也无法填入。不要把 `enabled` 或 `editable` 写进 `wait` 的 `selector` 或 `element_state` 类型的 `state`。
+- 操作成功后仍需核实业务结果。异步更新时先等预期内容出现，再断言或提取。对下载、网络响应等一次性事件，先监听再触发。
 - `force`、`position` 和坐标类点击是兜底手段。使用前要先确认不是遮罩、禁用态、iframe 或 locator 过宽导致的问题。
 
 ## 类型说明

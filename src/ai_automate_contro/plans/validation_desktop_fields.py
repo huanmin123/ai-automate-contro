@@ -163,13 +163,13 @@ def _validate_desktop_input_fields(
         _validate_string(step, "value", location, issues)
     if step_type == "hotkey":
         keys = step.get("keys")
-        if keys is None or _is_template(keys):
+        if "keys" not in step or _is_template(keys):
             return
         if not isinstance(keys, list) or not keys:
             issues.append(ValidationIssue(location, "keys 必须是非空字符串数组"))
             return
         for index, key in enumerate(keys):
-            if not isinstance(key, str) or not key:
+            if not isinstance(key, str) or not key.strip():
                 issues.append(ValidationIssue(f"{location}.keys[{index}]", "keys 每一项必须是非空字符串"))
     if step_type in {"click", "double_click", "right_click", "scroll"}:
         _validate_enum(step, "target", DESKTOP_INPUT_TARGETS, location, issues)
@@ -251,7 +251,7 @@ def _validate_desktop_input_target_requirements(
     issues: list[ValidationIssue],
 ) -> None:
     target = step.get("target")
-    if target in {"current_window_offset", "focused_window_offset"}:
+    if target in ("current_window_offset", "focused_window_offset"):
         for field in ("offset_x", "offset_y"):
             if field not in step:
                 issues.append(ValidationIssue(location, f"desktop_input.{step_type} target={target} 缺少必填字段：{field}"))
@@ -327,7 +327,7 @@ def _validate_desktop_capture_fields(
     _validate_int(step, "max_elements", location, issues, minimum=1)
     if step_type == "screenshot" and step.get("target") == "element":
         _validate_enum(step, "state", {"exists", "enabled", "disabled", "focused"}, location, issues)
-    if step_type == "screenshot" and step.get("target") in {"window", "element"} and "region" in step:
+    if step_type == "screenshot" and step.get("target") in ("window", "element") and "region" in step:
         issues.append(ValidationIssue(location, "desktop_capture.screenshot target=window/element 不能同时使用 region"))
     if step_type == "snapshot":
         _validate_bool(step, "include_windows", location, issues)
@@ -390,7 +390,7 @@ def _validate_desktop_vision_fields(
     _validate_int(step, "max_depth", location, issues, minimum=0)
     _validate_int(step, "max_elements", location, issues, minimum=1)
     if step_type == "locate_image":
-        if step.get("source_target") in {"window", "element"}:
+        if step.get("source_target") in ("window", "element"):
             _validate_desktop_vision_window_query_fields(step, location, issues)
         if step.get("source_target") == "element":
             _validate_desktop_element_locator_fields(step, location, issues)

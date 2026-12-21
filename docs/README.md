@@ -7,6 +7,8 @@
 - 使用、安装、打包和分发：读 [study/快速使用指南](./study/快速使用指南.md)、[study/分发包使用指南](./study/分发包使用指南.md)、[study/打包发布指南](./study/打包发布指南.md)。
 - 创建或修改 plan/action：读 [../handbook/README.md](../handbook/README.md)，再读对应 action 文档。
 - 理解架构和模块边界：读 [architecture/架构总览](./architecture/架构总览.md)。
+- 接手外部 Agent 功能开发，先核对[工作区、验证记录与待核问题](./develop/外部Agent开发交接.md)。
+- 评估 Codex、Zcode 等外部 Agent 接入：读 [外部 Agent 自动化执行设计（CLI、MCP 与 SDK）](./functions/外部Agent自动化执行设计.md)。
 - 修改 `AGENTS.md`、AI 协作规则、资源路径策略或验证矩阵：读 [develop/AI协作开发规范](./develop/AI协作开发规范.md)。
 - 修改 AI 终端、上下文、图片附件或调试修复：读 [architecture/AI终端与交互式执行架构](./architecture/AI终端与交互式执行架构.md)、[architecture/AI终端提示词与上下文策略](./architecture/AI终端提示词与上下文策略.md)、[architecture/AI调试修复工作流](./architecture/AI调试修复工作流.md)。
 - 修改功能能力或专项 AI 边界：读 [functions/核心功能设计](./functions/核心功能设计.md) 和 [functions/AI能力重构设计](./functions/AI能力重构设计.md)。

@@ -21,7 +21,9 @@
 
 触发等待类型必填字段：
 
-- `download`: `path`、`trigger`。下载保存到 `output/downloads/`。
+- `download`: `path`、`trigger`。下载保存到 `output/downloads/`。可选 `min_bytes` 为非负整数，默认 1，允许空文件时显式填 0。可选 `expected_sha256` 为 64 位十六进制摘要，忽略大小写。
+  - 执行器先检查渲染后的参数，再执行触发动作，将下载暂存到目标目录。大小或摘要不符时步骤失败，清理临时文件，保留原文件，不发布新路径。
+  - 校验通过后原子替换目标，再发布路径字符串。若后续输出发布失败，新文件仍会保留。大小校验无法识别内容非空的登录页。
 - `file_chooser`: `files`、`trigger`。等待文件选择器并设置本地文件。
 - `popup`: `popup_page`、`trigger`。捕获新页面并注册为命名页面。
 - `request`: `url`、`trigger`。捕获匹配请求。

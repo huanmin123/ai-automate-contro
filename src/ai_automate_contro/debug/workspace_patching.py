@@ -146,7 +146,10 @@ def _git_no_index_diff(
         str(original_path),
         str(modified_path),
     ]
-    completed = subprocess.run(args, cwd=str(cwd), capture_output=True, text=True, encoding="utf-8")
+    # An MCP server may already be reading the inherited input pipe.
+    completed = subprocess.run(
+        args, cwd=str(cwd), stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+    )
     if completed.returncode not in {0, 1}:
         raise RuntimeError(completed.stderr.strip() or "git diff failed")
     diff_text = completed.stdout

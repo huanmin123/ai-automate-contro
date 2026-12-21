@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
-from uuid import uuid4
+from typing import Annotated, Any, get_args
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import wrap_model_call
-from langchain.agents.middleware.types import ModelRequest, ModelResponse
+from langchain.agents.middleware.types import ModelRequest, ModelResponse, PrivateStateAttr
+from langgraph.managed import RemainingSteps
 from langchain_core.messages import SystemMessage
 from typing_extensions import NotRequired
 
+from ai_automate_contro.ai.prompts.terminal import line_instructions
 from ai_automate_contro.plans.packages import resolve_plan_path
 from ai_automate_contro.support.paths import path_from_text
 from ai_automate_contro.ai.work_plan import (
@@ -20,6 +21,9 @@ from ai_automate_contro.ai.work_plan import (
 
 
 class AITerminalState(AgentState):
+    # LangGraph expects the managed marker last. Keep it out of both public schemas.
+    remaining_steps: Annotated[int, PrivateStateAttr, *get_args(RemainingSteps)[1:]]
+    active_tool_groups: NotRequired[list[str]]
     current_plan_path: NotRequired[str]
     current_debug_workspace: NotRequired[str]
     latest_output_dir: NotRequired[str]
@@ -48,10 +52,10 @@ class AITerminalState(AgentState):
     latest_desktop_failure_repair_suggestions: NotRequired[str]
     latest_desktop_failure_state_files: NotRequired[str]
     latest_desktop_failure_screenshots: NotRequired[str]
-    work_plan_items: NotRequired[list[dict[str, str]]]
+    work_plan_items: NotRequired[list[dict[str, Any]]]
+    work_plan_goal: NotRequired[dict[str, Any] | None]
+    work_plan_turn_id: NotRequired[str]
     work_plan_summary: NotRequired[str]
-    work_plan_id: NotRequired[str]
-    work_plan_lifecycle: NotRequired[str]
 
 
 @wrap_model_call(state_schema=AITerminalState, name="AITerminalContextMiddleware")
@@ -59,37 +63,33 @@ def inject_ai_terminal_context(
     request: ModelRequest[Any],
     handler: Any,
 ) -> ModelResponse[Any]:
-    context_text = format_ai_terminal_context(request.state)
-    if not context_text:
-        return handler(request)
     base_content = request.system_message.content if request.system_message is not None else ""
     if isinstance(base_content, list):
         base_content = "\n".join(str(item) for item in base_content)
-    system_message = SystemMessage(content=f"{base_content}\n\n{context_text}".strip())
+    system_message = context_system_message(base_content, request.state)
     return handler(request.override(system_message=system_message))
 
 
+def merge_terminal_context(state: dict[str, Any], runtime: dict[str, Any]) -> dict[str, Any]:
+    return {**state, **{key: value for key, value in runtime.items()
+                       if not (key.startswith("latest_compression_") and state.get(key))}}
+
+
+def context_system_message(base_content: str, state: dict[str, Any]) -> SystemMessage:
+    layers = (base_content, line_instructions(state.get("active_tool_groups", ())),
+              format_ai_terminal_context(state))
+    return SystemMessage(content="\n\n".join(layer for layer in layers if layer))
+
+
 def build_ai_terminal_context_middleware(
-    context_state_provider: Callable[[], dict[str, Any]],
+    system_for_state: Callable[[dict[str, Any]], SystemMessage],
 ) -> Any:
     @wrap_model_call(state_schema=AITerminalState, name="AITerminalContextMiddleware")
     def _inject_runtime_ai_terminal_context(
         request: ModelRequest[Any],
         handler: Any,
     ) -> ModelResponse[Any]:
-        state = dict(request.state)
-        try:
-            state.update(context_state_provider())
-        except Exception:
-            pass
-        context_text = format_ai_terminal_context(state)
-        if not context_text:
-            return handler(request)
-        base_content = request.system_message.content if request.system_message is not None else ""
-        if isinstance(base_content, list):
-            base_content = "\n".join(str(item) for item in base_content)
-        system_message = SystemMessage(content=f"{base_content}\n\n{context_text}".strip())
-        return handler(request.override(system_message=system_message))
+        return handler(request.override(system_message=system_for_state(request.state)))
 
     return _inject_runtime_ai_terminal_context
 
@@ -164,8 +164,6 @@ def format_ai_terminal_context(state: dict[str, Any]) -> str:
     desktop_failure_repair_suggestions = state.get("latest_desktop_failure_repair_suggestions")
     desktop_failure_state_files = state.get("latest_desktop_failure_state_files")
     desktop_failure_screenshots = state.get("latest_desktop_failure_screenshots")
-    work_plan_id = state.get("work_plan_id")
-    work_plan_lifecycle = state.get("work_plan_lifecycle")
     if isinstance(desktop_platform, str) and desktop_platform:
         lines.append(f"- latest_desktop_inspection_platform: {desktop_platform}")
         added = True
@@ -199,27 +197,16 @@ def format_ai_terminal_context(state: dict[str, Any]) -> str:
     if isinstance(desktop_failure_screenshots, str) and desktop_failure_screenshots:
         lines.append(f"- latest_desktop_failure_screenshots: {desktop_failure_screenshots}")
         added = True
-    if isinstance(work_plan_id, str) and work_plan_id:
-        lines.append(f"- work_plan_id: {work_plan_id}")
-        added = True
-    if isinstance(work_plan_lifecycle, str) and work_plan_lifecycle:
-        lines.append(f"- work_plan_lifecycle: {work_plan_lifecycle}")
-        added = True
-    if not added:
-        plan_context = format_work_plan_for_context(
-            state.get("work_plan_items"),
-            summary=state.get("work_plan_summary", ""),
-        )
-        if not plan_context:
-            return ""
-        return plan_context
     plan_context = format_work_plan_for_context(
         state.get("work_plan_items"),
         summary=state.get("work_plan_summary", ""),
+        goal=state.get("work_plan_goal"),
     )
+    if not added:
+        return plan_context
     if plan_context:
         lines.extend(["", plan_context])
-    lines.append("如果用户没有指定路径，优先使用这些上下文。用户在 active 工作计划期间发送的后续消息都是对当前计划的引导或纠正，不要新建第二份待办。只有当前计划 completed/canceled，或用户明确要求放弃后，才能 start 新计划。需要历史细节时，先读取压缩摘要，再按需读取归档消息文件的相关行段。")
+    lines.append("如果用户没有指定路径，优先使用这些上下文；如果上下文不足，再询问或调用工具确认。需要历史细节时，先读取压缩摘要，再按需读取归档消息文件的相关行段。")
     return "\n".join(lines)
 
 
@@ -230,6 +217,8 @@ def context_update_from_tool_result(
 ) -> dict[str, str]:
     update: dict[str, str] = {}
     if tool_name == "update_work_plan":
+        return {}
+    if tool_name == "read_output_artifact" and result.get("ok") is False:
         return {}
     for key in ("plan_path", "output_dir", "workspace"):
         _capture_context_value(update, key, arguments.get(key))
@@ -253,6 +242,8 @@ def context_update_from_tool_result(
 
     nested_result = result.get("result")
     if isinstance(nested_result, dict):
+        if tool_name == "run_debug_plan" and result.get("ok") is True:
+            _capture_context_value(update, "plan_path", nested_result.get("plan_path"))
         _capture_context_value(update, "output_dir", nested_result.get("output_dir"))
         _capture_context_value(update, "workspace", nested_result.get("workspace"))
 
@@ -320,28 +311,14 @@ def context_update_from_tool_result(
 
 def work_plan_update_from_tool_result(
     tool_name: str,
-    arguments: dict[str, Any],
     result: dict[str, Any],
-    current_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if tool_name != "update_work_plan" or not isinstance(result, dict) or result.get("ok") is False:
         return {}
-    operation = str(result.get("operation") or arguments.get("operation") or "continue")
-    previous_id = ""
-    if isinstance(current_state, dict):
-        previous_id = str(current_state.get("work_plan_id") or current_state.get("id") or "")
-    lifecycle = {
-        "start": "active",
-        "continue": "active",
-        "complete": "completed",
-        "cancel": "canceled",
-    }.get(operation, "active")
-    work_plan_id = f"work-plan-{uuid4().hex[:12]}" if operation == "start" else previous_id or f"work-plan-{uuid4().hex[:12]}"
     return {
         "work_plan_items": normalize_work_plan_items(result.get("items")),
+        "work_plan_goal": result.get("goal"),
         "work_plan_summary": normalize_work_plan_summary(result.get("summary", "")),
-        "work_plan_id": work_plan_id,
-        "work_plan_lifecycle": lifecycle,
     }
 
 

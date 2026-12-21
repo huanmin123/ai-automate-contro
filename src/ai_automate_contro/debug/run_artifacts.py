@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import json
 from pathlib import Path
 from typing import Any
@@ -7,6 +8,7 @@ from typing import Any
 from ai_automate_contro.debug.workspace_io import is_relative_to
 from ai_automate_contro.plans.artifacts import list_output_artifacts
 from ai_automate_contro.plans.packages import find_latest_run_output
+from ai_automate_contro.support.evidence_json import decode_evidence_json
 from ai_automate_contro.support.paths import path_from_text
 
 
@@ -28,13 +30,19 @@ TEXT_ARTIFACT_SUFFIXES = {
 }
 
 
+def read_run_record_if_exists(path: Path) -> Any | None:
+    if not path.exists():
+        return None
+    return decode_evidence_json(path.read_text(encoding="utf-8"))
+
+
 def read_latest_run_state_tool(resolve_plan_path: Any, plan_path: str | Path) -> dict[str, Any]:
     resolved_plan_path = resolve_plan_path(plan_path)
     output_dir = find_latest_run_output(resolved_plan_path.parent)
     if output_dir is None:
         return {"ok": True, "output_dir": "", "state": None}
     state_path = output_dir / "state.json"
-    state = read_json_if_exists(state_path)
+    state = read_run_record_if_exists(state_path)
     return {
         "ok": True,
         "output_dir": str(output_dir),
@@ -68,14 +76,23 @@ def read_run_log_tool(
     run_output_dir = resolve_run_output_dir(plan_path, output_dir)
     log_path = run_output_dir / "run.log"
     resolved_lines = clamp_count(lines, max_count=MAX_RUN_LOG_LINES)
+    tail, earlier = _optional_tail(log_path, resolved_lines)
     return {
-        "ok": log_path.exists(),
+        "ok": earlier is not None,
         "output_dir": str(run_output_dir),
         "path": str(log_path),
-        "lines": tail_lines(log_path, resolved_lines) if log_path.exists() else [],
+        "lines": tail,
+        "has_earlier": earlier,
         "requested_lines": lines,
         "max_lines": MAX_RUN_LOG_LINES,
     }
+
+
+def _decode_record(line: str) -> Any:
+    try:
+        return decode_evidence_json(line)
+    except (ValueError, RecursionError):
+        return {"raw": line}
 
 
 def read_run_events_tool(
@@ -88,18 +105,14 @@ def read_run_events_tool(
     run_output_dir = resolve_run_output_dir(plan_path, output_dir)
     events_path = run_output_dir / "events.jsonl"
     resolved_lines = clamp_count(lines, max_count=MAX_RUN_EVENT_LINES)
-    events: list[Any] = []
-    if events_path.exists():
-        for line in tail_lines(events_path, resolved_lines):
-            try:
-                events.append(json.loads(line))
-            except json.JSONDecodeError:
-                events.append({"raw": line})
+    tail, earlier = _optional_tail(events_path, resolved_lines)
+    events = [_decode_record(line) for line in tail]
     return {
-        "ok": events_path.exists(),
+        "ok": earlier is not None,
         "output_dir": str(run_output_dir),
         "path": str(events_path),
         "events": events,
+        "has_earlier": earlier,
         "requested_lines": lines,
         "max_lines": MAX_RUN_EVENT_LINES,
     }
@@ -150,7 +163,23 @@ def read_output_artifact_tool(
     if artifact_path.suffix.lower() not in TEXT_ARTIFACT_SUFFIXES:
         return payload
     resolved_max_bytes = max(0, min(int(max_bytes), MAX_TEXT_ARTIFACT_BYTES))
-    content, truncated = read_text_preview(artifact_path, max_bytes=resolved_max_bytes)
+    with artifact_path.open("rb") as stream:
+        data = stream.read(resolved_max_bytes + 1)
+    truncated = len(data) > resolved_max_bytes
+    # A preview can end inside a UTF-8 character. Only EOF requires a complete sequence.
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    prefix = data[:resolved_max_bytes]
+    content = decoder.decode(prefix, final=not truncated)
+    if "\ufffd" in content:
+        literal = "\ufffd".encode("utf-8")
+        offset = prefix.index(literal)
+        payload["encoding_evidence"] = {
+            "literal_codepoint": "U+FFFD",
+            "source_bytes_hex": prefix[offset:offset + len(literal)].hex(),
+            "first_byte_offset": offset,
+            "occurrences": content.count("\ufffd"),
+            "note": "可见文本中的 U+FFFD 均来自文件原始字节，严格解码未插入替换字符。",
+        }
     lines = content.splitlines()
     payload["truncated"] = truncated
     payload["requested_max_bytes"] = max_bytes
@@ -222,17 +251,37 @@ def read_json_if_exists(path: Path) -> Any | None:
 def tail_lines(path: Path, count: int) -> list[str]:
     if count <= 0:
         return []
+    return _read_tail(path, count)[0]
+
+
+def _optional_tail(path: Path, count: int) -> tuple[list[str], bool | None]:
+    try:
+        return _read_tail(path, count)
+    except FileNotFoundError:
+        return [], None
+
+
+def _read_tail(path: Path, count: int) -> tuple[list[str], bool]:
+    """Count LF boundaries before decoding so Unicode field contents stay intact."""
     block_size = 8192
-    data = b""
+    blocks = []
+    needed = count
     with path.open("rb") as file:
-        file.seek(0, 2)
-        position = file.tell()
-        while position > 0 and data.count(b"\n") <= count:
+        position = file.seek(0, 2)
+        if count <= 0 or not position:
+            return [], bool(position)
+        while position > 0 and needed > 0:
             read_size = min(block_size, position)
             position -= read_size
             file.seek(position)
-            data = file.read(read_size) + data
-    return data.decode("utf-8", errors="replace").splitlines()[-count:]
+            block = file.read(read_size)
+            if not blocks and block.endswith(b"\n"):
+                needed += 1  # A final terminator does not start a new record.
+            needed -= block.count(b"\n")
+            blocks.append(block)
+    data = b"".join(reversed(blocks)).replace(b"\r\n", b"\n")
+    lines = data.removesuffix(b"\n").split(b"\n")[-count:]
+    return [line.decode("utf-8", errors="replace") for line in lines], needed <= 0
 
 
 def read_text_preview(path: Path, *, max_bytes: int) -> tuple[str, bool]:
@@ -255,10 +304,7 @@ def read_jsonl_tail(path: Path, count: int) -> list[dict[str, Any]]:
     if not path.exists():
         return events
     for line in tail_lines(path, count):
-        try:
-            value = json.loads(line)
-        except json.JSONDecodeError:
-            value = {"raw": line}
+        value = _decode_record(line)
         if isinstance(value, dict):
             events.append(value)
         else:

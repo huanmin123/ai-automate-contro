@@ -19,12 +19,21 @@
 | `text` | `selector`、`text` | 等待文本匹配 |
 | `count` | `selector`、`expected` | 等待元素数量匹配 |
 | `load_state` | `state` | 等待页面加载状态 |
-| `element_state` | `state` | 等待语义定位或 selector 对应元素状态 |
+| `element_state` | `state` 和定位条件 | 用语义定位或 `selector` 等待元素状态 |
 | `function` | `js` | 等待页面 JS 条件返回真值 |
 
 没有 `type: timeout`。固定等 2 秒应写 `type: time` 加 `seconds: 2`，条件等待不要用固定等待代替。
 
 包含 `selector`、`url`、`text`、`expected`、`state` 或 `js` 的等待必须显式写非 `time` 的 `type`。这样可以避免把本来想写成条件等待的步骤静默执行成固定等待。
+
+## 选择等待条件
+
+`selector` 默认等到 `visible`。`element_state` 必须显式传 `state`。这两种等待只支持以下状态。
+
+- `attached` 表示元素已在 DOM 中，`detached` 表示已移出 DOM。
+- `visible` 表示元素可见，`hidden` 在元素不可见或已移出 DOM 时都能满足。
+
+可见的控件仍可能禁用或只读。`enabled` 和 `editable` 不能作为这两种等待的 `state`。先完成解锁控件的前置操作，再用 `element` 的 `click` 或 `fill`，两者默认会自动等待操作条件满足。若业务结果异步更新，应等到预期文本或状态出现再读取。
 
 ## 可选字段
 

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from ai_automate_contro.ai.session_compression import session_root
+from ai_automate_contro.ai.session_paths import session_root
 from ai_automate_contro.support.paths import path_from_text
 
 
@@ -220,6 +220,14 @@ def format_pending_attachments(attachments: list[ImageAttachment]) -> str:
             f"({attachment.mime_type}, {_format_bytes(attachment.size_bytes)})"
         )
     return "\n".join(lines)
+
+
+def register_image_attachments(pending: list[ImageAttachment], attachments: list[ImageAttachment]) -> list[str]:
+    """Recheck capacity after the clipboard read and assign consecutive numbers."""
+    count = len(pending)
+    _ensure_capacity(count, adding=len(attachments))
+    pending.extend(attachments)
+    return [image_attachment_placeholder(count + i) for i in range(1, len(attachments) + 1)]
 
 
 def image_attachment_placeholder(index: int) -> str:

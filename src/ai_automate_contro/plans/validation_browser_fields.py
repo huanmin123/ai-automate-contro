@@ -72,9 +72,9 @@ def _validate_open_browser_fields(
     if step.get("use_profile") is True and "storage_state_path" in step:
         issues.append(ValidationIssue(location, "open_browser.use_profile=true 时不能同时使用 storage_state_path。"))
     _validate_enum(step, "browser_type", {"chromium", "firefox", "webkit"}, location, issues)
-    if step.get("use_profile") is True and step.get("browser_type") not in {None, "chromium"} and not _is_template(step.get("browser_type")):
+    if step.get("use_profile") is True and step.get("browser_type") not in (None, "chromium") and not _is_template(step.get("browser_type")):
         issues.append(ValidationIssue(location, "open_browser.use_profile=true 仅支持 browser_type=chromium；Chrome/Edge 请使用 channel。"))
-    if step.get("browser_type") not in {None, "chromium"} and "channel" in step and not _is_template(step["channel"]):
+    if step.get("browser_type") not in (None, "chromium") and "channel" in step and not _is_template(step["channel"]):
         issues.append(ValidationIssue(location, "open_browser.channel 仅支持 browser_type=chromium"))
     for field in (
         "headed",
@@ -191,6 +191,13 @@ def _validate_extract_fields(
     location: str,
     issues: list[ValidationIssue],
 ) -> None:
+    if step_type == "paged_table":
+        from ai_automate_contro.plans.paged_table import check_page_options
+
+        try:
+            check_page_options(step, rendered=False)
+        except ValueError as exc:
+            issues.append(ValidationIssue(location, str(exc)))
     if step_type == "aria_snapshot":
         _validate_int(step, "timeout", location, issues, minimum=0)
         _validate_int(step, "depth", location, issues, minimum=0)

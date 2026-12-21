@@ -39,6 +39,27 @@
       }
     },
     {
+      "name": "http-invalid-platform-url",
+      "expected_message": "platform_overrides.macos: url 格式错误",
+      "plan": {
+        "name": "negative-http-invalid-platform-url",
+        "steps": [
+          {
+            "action": "http",
+            "type": "request",
+            "method": "GET",
+            "url": "http://127.0.0.1:43125/json",
+            "platform_overrides": {
+              "macos": {
+                "url": "http://["
+              }
+            }
+          }
+        ],
+        "automation_type": "browser"
+      }
+    },
+    {
       "name": "command-missing-command",
       "expected_message": "command.run 需要 command、commands 或 argv 之一",
       "plan": {

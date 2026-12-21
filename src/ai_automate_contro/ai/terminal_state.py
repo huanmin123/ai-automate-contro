@@ -4,8 +4,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from langchain_core.messages import AIMessage, BaseMessage
-from langgraph.types import Interrupt
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langgraph.types import Command, Interrupt
 
 from ai_automate_contro.ai.session_compression import (
     MANUAL_COMPRESS_KEEP_MESSAGES,
@@ -13,7 +13,7 @@ from ai_automate_contro.ai.session_compression import (
     count_ai_terminal_tokens,
 )
 from ai_automate_contro.ai.session_store import CONTEXT_STATE_KEYS, update_ai_terminal_session_index
-from ai_automate_contro.ai.terminal_context import context_update_from_tool_result
+from ai_automate_contro.ai.terminal_context import context_update_from_tool_result, merge_terminal_context
 from ai_automate_contro.ai.terminal_context import work_plan_update_from_tool_result
 from ai_automate_contro.ai.terminal_events import AITerminalEvent
 from ai_automate_contro.ai.terminal_message_utils import (
@@ -21,7 +21,7 @@ from ai_automate_contro.ai.terminal_message_utils import (
     interrupt_action_requests,
     message_content_to_text,
 )
-from ai_automate_contro.ai.work_plan import format_work_plan_for_terminal
+from ai_automate_contro.ai.work_plan import advance_work_plan, format_work_plan_for_terminal, previous_work_goal
 
 
 MAX_CLIENT_DIFF_CHARS = 12000
@@ -29,15 +29,10 @@ MAX_CLIENT_DIFF_CHARS = 12000
 
 class AITerminalStateMixin:
     def _last_assistant_message(self, messages: list[BaseMessage]) -> str:
-        for message in reversed(messages):
-            if not isinstance(message, AIMessage):
-                continue
-            if message.tool_calls:
-                continue
-            content = message_content_to_text(message.content).strip()
-            if content:
-                return content
-        return ""
+        message = messages[-1] if messages else None
+        if not isinstance(message, AIMessage) or message.tool_calls or message.invalid_tool_calls:
+            return ""
+        return message_content_to_text(message.content)
 
     def _latest_user_approved(self) -> bool:
         return self._approval_resume_active
@@ -89,27 +84,27 @@ class AITerminalStateMixin:
             "latest_desktop_failure_repair_suggestions",
             "latest_desktop_failure_state_files",
             "latest_desktop_failure_screenshots",
-            "work_plan_id",
-            "work_plan_lifecycle",
         ):
             value = values.get(key)
             if isinstance(value, str) and value:
                 result[key] = value
+        if "active_tool_groups" in values:
+            result["active_tool_groups"] = values["active_tool_groups"]
         work_plan_items = values.get("work_plan_items")
         if isinstance(work_plan_items, list):
             result["work_plan_items"] = work_plan_items
+        if values.get("work_plan_goal"):
+            result["work_plan_goal"] = values["work_plan_goal"]
         work_plan_summary = values.get("work_plan_summary")
         if isinstance(work_plan_summary, str) and work_plan_summary:
             result["work_plan_summary"] = work_plan_summary
         runtime_context = getattr(self, "_runtime_context_state", {})
         if isinstance(runtime_context, dict):
-            result.update(
-                {
-                    str(key): str(value)
-                    for key, value in runtime_context.items()
-                    if key in CONTEXT_STATE_KEYS and value
-                }
-            )
+            result = merge_terminal_context(result, {
+                str(key): str(value)
+                for key, value in runtime_context.items()
+                if key in CONTEXT_STATE_KEYS and value
+            })
         return result
 
     def _update_context_state(self, update: dict[str, Any]) -> None:
@@ -131,21 +126,69 @@ class AITerminalStateMixin:
             return
         self._print_tool_progress("start", tool_name, arguments)
 
-    def _after_tool_call(self, tool_name: str, arguments: dict[str, Any], result: dict[str, Any]) -> None:
+    def _call_work_plan_tool(self, request, handler) -> ToolMessage | Command:
+        # All calls in the batch share the same state. Avoid competing writes to a LastValue channel.
+        # An approval rejection can append ToolMessages before the remaining calls execute.
+        calls = next(m.tool_calls for m in reversed(request.state["messages"]) if isinstance(m, AIMessage))
+
+        def reject(reason: str) -> ToolMessage:
+            return ToolMessage(
+                name="update_work_plan",
+                tool_call_id=request.tool_call["id"],
+                status="error",
+                content=json.dumps({"ok": False, "error": reason}, ensure_ascii=False),
+            )
+
+        if sum(call["name"] == "update_work_plan" for call in calls) > 1:
+            return reject("同一批只能提交一次完整工作计划。")
+        previous = request.state.get("work_plan_goal")
+        token = previous_work_goal.set(previous)
         try:
-            current_work_plan = self._work_plan_state()
-        except (AttributeError, RuntimeError):
-            current_work_plan = {}
-        work_plan_update = work_plan_update_from_tool_result(
-            tool_name,
-            arguments,
-            result,
-            current_work_plan,
+            message = handler(request)
+        finally:
+            previous_work_goal.reset(token)
+        if not isinstance(message, ToolMessage) or message.status == "error":
+            return message
+        update = work_plan_update_from_tool_result("update_work_plan", json.loads(message.content))
+        if not update:
+            return message
+        items = update["work_plan_items"]
+        goal = update["work_plan_goal"]
+        if (previous and previous["status"] == "completed" and items and items != request.state["work_plan_items"]
+                and request.tool_call["args"].get("goal") is None and goal["status"] != "active"):
+            return reject("修改已完成目标的步骤时，请显式重开或替换目标。")
+        active = goal["status"] == "active" if goal else any(item.get("complete_on") for item in items)
+        update["work_plan_turn_id"] = self._execution_turn_id() if active else ""
+        return self._work_plan_command(message, update)
+
+    def _advance_work_plan(self, request, message):
+        turn = request.state.get("work_plan_turn_id")
+        if not turn or turn != self._execution_turn_id():
+            return message
+        if not isinstance(message, ToolMessage) or message.status != "success":
+            return message
+        batch = next(m.tool_calls for m in reversed(request.state["messages"]) if isinstance(m, AIMessage))
+        if len(batch) != 1:
+            return message
+        call = request.tool_call
+        items = advance_work_plan(
+            request.state["work_plan_items"], call["name"], call["args"], json.loads(message.content),
         )
-        if work_plan_update:
-            self._update_context_state(work_plan_update)
-            self._sync_current_session_index()
-            self._emit_work_plan_updated(work_plan_update["work_plan_items"], work_plan_update.get("work_plan_summary", ""))
+        if items is None:
+            return message
+        return self._work_plan_command(message, {
+            "work_plan_items": items,
+            "work_plan_summary": request.state.get("work_plan_summary", ""),
+            "work_plan_goal": request.state.get("work_plan_goal"),
+        })
+
+    def _work_plan_command(self, message: ToolMessage, update: dict[str, Any]) -> Command:
+        self._emit_work_plan_updated(update["work_plan_items"], update["work_plan_summary"], update["work_plan_goal"])
+        # Return the update to the running graph so its next checkpoint includes the plan.
+        return Command(update={"messages": [message], **update})
+
+    def _after_tool_call(self, tool_name: str, arguments: dict[str, Any], result: dict[str, Any]) -> None:
+        if tool_name == "update_work_plan" and result.get("ok") is not False:
             return
         self._print_tool_progress("done", tool_name, arguments, result)
         self._emit_tool_followup_events(tool_name, arguments, result)
@@ -161,12 +204,11 @@ class AITerminalStateMixin:
         return {
             "items": items if isinstance(items, list) else [],
             "summary": summary if isinstance(summary, str) else "",
-            "id": values.get("work_plan_id") if isinstance(values.get("work_plan_id"), str) else "",
-            "lifecycle": values.get("work_plan_lifecycle") if isinstance(values.get("work_plan_lifecycle"), str) else "",
+            **({"goal": values["work_plan_goal"]} if values.get("work_plan_goal") else {}),
         }
 
-    def _emit_work_plan_updated(self, items: list[dict[str, str]], summary: str = "") -> None:
-        text = format_work_plan_for_terminal(items, summary=summary)
+    def _emit_work_plan_updated(self, items: list[dict[str, Any]], summary: str, goal: dict[str, Any] | None) -> None:
+        text = format_work_plan_for_terminal(items, summary=summary, goal=goal)
         self._emit_activity(
             "更新工作计划",
             category="plan",
@@ -178,7 +220,7 @@ class AITerminalStateMixin:
                 "work_plan_updated",
                 title="工作计划",
                 text=text,
-                data={"items": items, "summary": summary},
+                data={"items": items, "summary": summary, **({"goal": goal} if goal else {})},
             )
         )
 
@@ -259,8 +301,6 @@ class AITerminalStateMixin:
         )
 
     def _sync_current_session_index(self) -> None:
-        if not getattr(self, "_durable_session", True):
-            return
         update_ai_terminal_session_index(
             self.project_root,
             self.checkpointer,
@@ -291,11 +331,18 @@ class AITerminalStateMixin:
             )
             return
         chunks = ["AI 请求执行受保护工具。"]
+        approval = {"approval_kind": "tool_approval", "approval_count": len(requests)}
         for index, request in enumerate(requests, start=1):
             name = request.get("name", "<未知>")
             raw_args = request.get("args", {})
             args = _client_safe_data(raw_args) if isinstance(raw_args, dict) else {}
             description = request.get("description", "")
+            if index == 1:
+                approval["first_tool"] = name
+                for key in ("workspace", "plan_path", "target_path", "path"):
+                    if isinstance(args.get(key), str) and args[key]:
+                        approval["first_target"] = args[key]
+                        break
             chunks.append(f"{index}. 工具：{name}")
             if description:
                 chunks.append(str(description))
@@ -305,7 +352,7 @@ class AITerminalStateMixin:
             AITerminalEvent(
                 "approval_requested",
                 text="\n".join(chunks),
-                data={"approval_kind": "tool_approval"},
+                data=approval,
             )
         )
 
@@ -326,6 +373,7 @@ class AITerminalStateMixin:
             messages,
             reason=reason,
             keep_messages=MANUAL_COMPRESS_KEEP_MESSAGES,
+            context=self._context_state(),
         )
         if result is None:
             summary = "Manual archive created, but the thread is too small to replace with a compressed summary."
@@ -385,8 +433,13 @@ class AITerminalStateMixin:
         connection = getattr(self, "_checkpoint_connection", None)
         if connection is None:
             return
-        connection.close()
         self._checkpoint_connection = None
+        try:
+            connection.close()
+        finally:
+            clients = getattr(self, "_model_clients", None)
+            if clients is not None:
+                clients.close()
 
     def _emit_activity(self, text: str, *, category: str, phase: str, **data: Any) -> None:
         payload = {"category": category, "phase": phase}
@@ -510,19 +563,6 @@ def _tool_result_summary(tool_name: str, result: dict[str, Any]) -> str:
         summary_parts.append(f"status={status}")
         if result.get("output_dir"):
             summary_parts.append(f"output={_compact_path(result.get('output_dir'))}")
-        if result.get("error"):
-            summary_parts.append(f"error={_compact_tool_value(result.get('error'), limit=120)}")
-    elif tool_name == "run_local_command":
-        if result.get("command"):
-            summary_parts.append(f"command={_compact_tool_value(result.get('command'), limit=120)}")
-        elif result.get("argv"):
-            summary_parts.append(f"argv={_compact_tool_value(result.get('argv'), limit=120)}")
-        if result.get("cwd"):
-            summary_parts.append(f"cwd={_compact_path(result.get('cwd'))}")
-        if result.get("timed_out"):
-            summary_parts.append("timed_out=true")
-        elif result.get("exit_code") is not None:
-            summary_parts.append(f"exit_code={result.get('exit_code')}")
         if result.get("error"):
             summary_parts.append(f"error={_compact_tool_value(result.get('error'), limit=120)}")
     elif tool_name in {"validate_plan", "validate_debug_plan"}:

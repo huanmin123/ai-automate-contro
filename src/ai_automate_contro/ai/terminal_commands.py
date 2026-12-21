@@ -1,17 +1,18 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from pathlib import Path
 
 from ai_automate_contro.ai.image_attachments import (
+    ImageAttachment,
     attach_clipboard_images,
     attach_image_file,
     image_attachment_placeholder,
+    register_image_attachments,
 )
 from ai_automate_contro.ai.service import service_config_for_artifact
 from ai_automate_contro.ai.session_compression import (
-    AUTO_COMPRESS_TRIGGER_TOKENS,
-    MODEL_CONTEXT_TOKEN_LIMIT,
-    POST_COMPRESS_KEEP_TOKENS,
     count_ai_terminal_tokens,
     make_thread_id,
 )
@@ -23,20 +24,37 @@ from ai_automate_contro.ai.session_store import (
     list_ai_terminal_sessions,
     resolve_ai_terminal_session,
     session_index_path,
-    set_active_ai_terminal_thread,
     update_ai_terminal_session_index,
 )
+from ai_automate_contro.ai.task_recovery import create_task_thread
 from ai_automate_contro.ai.work_plan import format_work_plan_for_terminal
 
 
 class AITerminalCommandsMixin:
+    def _context_window_status(self, estimated_tokens: int | None) -> dict:
+        budget = self.context_budget
+        last = self._request_budgets.get(self.thread_id)
+        return {
+            "model_context_token_limit": budget.context_window_tokens,
+            "max_output_tokens": budget.max_output_tokens,
+            "reasoning_effort": budget.reasoning_effort,
+            "graph_recursion_limit": self.graph_recursion_limit,
+            "estimated_usage_ratio": (
+                round(estimated_tokens / budget.context_window_tokens, 4) if estimated_tokens is not None else None
+            ),
+            "last_request": last,
+        }
+
     def do_status(self, _: str) -> None:
         """查看当前 AI 会话状态。"""
         messages = self._current_messages()
         self._sync_current_session_index()
         session = current_ai_terminal_session(self.checkpointer, self.thread_id, project_root=self.project_root)
         interrupts = self._current_interrupts()
-        estimated_tokens = count_ai_terminal_tokens(messages) if messages else 0
+        try:
+            estimated_tokens = count_ai_terminal_tokens(messages) if messages else 0
+        except Exception:
+            estimated_tokens = None
         payload = {
             "project_root": str(self.project_root),
             "service": self.config.service_name,
@@ -51,14 +69,7 @@ class AITerminalCommandsMixin:
             "checkpoint": session.to_dict() if session is not None else None,
             "messages": len(messages),
             "estimated_tokens": estimated_tokens,
-            "context_window": {
-                "model_context_token_limit": MODEL_CONTEXT_TOKEN_LIMIT,
-                "auto_compress_trigger_tokens": AUTO_COMPRESS_TRIGGER_TOKENS,
-                "post_compress_keep_tokens": POST_COMPRESS_KEEP_TOKENS,
-                "graph_recursion_limit": self.graph_recursion_limit,
-                "estimated_usage_ratio": round(estimated_tokens / MODEL_CONTEXT_TOKEN_LIMIT, 4),
-                "auto_compress_trigger_ratio": round(AUTO_COMPRESS_TRIGGER_TOKENS / MODEL_CONTEXT_TOKEN_LIMIT, 4),
-            },
+            "context_window": self._context_window_status(estimated_tokens),
             "pending_approval": bool(interrupts),
             "pending_attachments": [attachment.to_dict() for attachment in self._pending_attachments],
             "context_state": self._context_state(),
@@ -71,11 +82,8 @@ class AITerminalCommandsMixin:
         state = state_provider() if callable(state_provider) else {}
         items = state.get("items") if isinstance(state, dict) else []
         summary = state.get("summary") if isinstance(state, dict) else ""
-        lifecycle = state.get("lifecycle") if isinstance(state, dict) else ""
-        rendered = format_work_plan_for_terminal(items, summary=summary)
-        if lifecycle:
-            rendered = f"计划状态：{lifecycle}\n{rendered}"
-        self._emit_system_output(rendered)
+        goal = state.get("goal") if isinstance(state, dict) else None
+        self._emit_system_output(format_work_plan_for_terminal(items, summary=summary, goal=goal))
 
     def do_sessions(self, arg: str) -> None:
         """列出已保存的 AI 会话：/sessions [limit|all] [--json]"""
@@ -106,14 +114,21 @@ class AITerminalCommandsMixin:
         self._emit_system_output(format_sessions_table(sessions))
 
     def do_resume(self, arg: str) -> None:
-        """恢复已保存的 AI 会话：/resume <thread-id-or-index>"""
+        """恢复会话，或用 /resume --task <thread-id-or-index> 单独恢复未完成的任务。"""
+        parts = arg.split(maxsplit=1)
+        task = parts[:1] == ["--task"]
         try:
-            next_thread_id = resolve_ai_terminal_session(self.checkpointer, arg, project_root=self.project_root)
+            if task and len(parts) == 1:
+                raise ValueError("用法：/resume --task <thread-id-or-index>")
+            next_thread_id = resolve_ai_terminal_session(
+                self.checkpointer, parts[1] if task else arg, project_root=self.project_root,
+            )
+            if task:
+                next_thread_id = create_task_thread(self, next_thread_id)
         except Exception as error:
             self._emit_error(error)
             return
         self.thread_id = next_thread_id
-        set_active_ai_terminal_thread(self.project_root, self.thread_id)
         self._current_turn_text = None
         self._approval_resume_active = False
         self._last_error = ""
@@ -121,6 +136,13 @@ class AITerminalCommandsMixin:
         session = current_ai_terminal_session(self.checkpointer, self.thread_id, project_root=self.project_root)
         self._runtime_context_state = dict(session.context_state) if session is not None else {}
         self._emit_system_output(f"AI 会话线程：{self.thread_id}")
+        if task:
+            self.do_plan("")
+            if entry := self._runtime_context_state.get("current_plan_path"):
+                self._emit_system_output(f"当前计划：{entry}")
+                if notice := self._run_notice(Path(entry)):
+                    self._emit_system_output(notice)
+            return
         if session is not None:
             self._emit_system_output(
                 f"消息数={session.message_count} checkpoint 数={session.checkpoint_count} "
@@ -129,13 +151,8 @@ class AITerminalCommandsMixin:
 
     def do_new(self, arg: str) -> None:
         """新建 AI 会话线程：/new [thread-id]"""
-        current_plan = self._work_plan_state()
-        if current_plan.get("lifecycle") == "active":
-            self._update_context_state({"work_plan_lifecycle": "canceled"})
-            self._sync_current_session_index()
         next_thread_id = arg.strip() or make_thread_id("thread")
         self.thread_id = next_thread_id
-        set_active_ai_terminal_thread(self.project_root, self.thread_id)
         self._current_turn_text = None
         self._approval_resume_active = False
         self._last_error = ""
@@ -167,13 +184,22 @@ class AITerminalCommandsMixin:
         """把图片文件加入下一条 AI 消息：/image <image-path>"""
         self._add_image_file(arg)
 
-    def attach_clipboard_images(self) -> list[str]:
+    def prepare_clipboard_images(self) -> Callable[[], list[str]]:
+        thread_id = self.thread_id
         attachments = attach_clipboard_images(
             self.project_root,
-            self.thread_id,
+            thread_id,
             pending_count=len(self._pending_attachments),
         )
-        self._pending_attachments.extend(attachments)
+
+        def register() -> list[str]:
+            if thread_id != self.thread_id:
+                return []
+            return self.register_clipboard_images(attachments)
+
+        return register
+
+    def register_clipboard_images(self, attachments: list[ImageAttachment]) -> list[str]:
+        placeholders = register_image_attachments(self._pending_attachments, attachments)
         self._pending_attachment_placeholder_required.extend(False for _ in attachments)
-        start = len(self._pending_attachments) - len(attachments) + 1
-        return [image_attachment_placeholder(index) for index in range(start, len(self._pending_attachments) + 1)]
+        return placeholders
