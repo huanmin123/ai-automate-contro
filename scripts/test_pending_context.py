@@ -1,6 +1,7 @@
 """Inspect real offline terminal requests for source-scoped recovery notices."""
 import json
 import unittest
+from unittest.mock import patch
 
 import test_acceptance_guard as guard
 from test_terminal_requests import REVIEW_AND_RUN
@@ -18,10 +19,21 @@ class PendingContext(unittest.TestCase):
 
     def request(self, agent, path):
         self.replies = [("read_plan_package", dict(plan_path=str(path))), "done"]
-        agent.ask_once("读取当前计划")
+        middleware = agent.summary_middleware
+        original = middleware.request_inputs
+        previews = []
+
+        def capture(state):
+            system, tools = original(state)
+            previews.append(system.content)
+            return system, tools
+
+        with patch.object(middleware, "request_inputs", capture):
+            agent.ask_once("读取当前计划")
         system = self.sent[-1]["messages"][0]["content"]
-        preview, _ = agent.summary_middleware.request_inputs(agent._context_state())
-        self.assertEqual(system, preview.content)
+        self.assertEqual(system, previews[-1])
+        after, _ = original(agent._context_state())
+        self.assertNotIn("当前入口参数示例", after.content)
         self.assertNotIn(NOTICE, json.dumps(agent._context_state(), ensure_ascii=False))
         return system
 

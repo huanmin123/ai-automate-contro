@@ -1,0 +1,129 @@
+"""Exercise physical log and JSONL records through the terminal registry."""
+from io import BytesIO
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from ai_automate_contro.ai.terminal_tool_registry import call_ai_terminal_tool
+from ai_automate_contro.debug.run_artifacts import tail_lines, read_jsonl_tail
+from ai_automate_contro.support.logger import RunLogger
+import probe_run_tail as probe
+
+
+class RunTail(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.entry = self.root / "plan.json"
+        self.entry.write_text('{"steps":[{"action":"extract"}]}', encoding="utf8")
+        self.directory = self.root / "output/run"
+        self.logger = RunLogger(self.directory, echo=False)
+
+    def call(self, name, **kwargs):
+        return call_ai_terminal_tool(name, self.root, dict(
+            plan_path=str(self.entry), output_dir=str(self.directory), **kwargs))
+
+    def test_failure_without_fallback(self):
+        error = "查询\u0085数量\u2028错误\u2029甲"
+        self.logger.log("ERROR", "step 1 failed", step=1, action="extract", error=error)
+        command = {"message": error}
+        (self.directory / "commands.jsonl").write_text(json.dumps(command, ensure_ascii=False), encoding="utf8")
+        analysis = self.call("analyze_latest_run_failure", event_lines=1, log_lines=1)
+        self.assertEqual(analysis["error"], error)
+        self.assertEqual(analysis["failed_step"]["step"], 1)
+        self.assertEqual(analysis["plan_context"]["failed_step"], {"action": "extract"})
+        self.assertEqual(analysis["commands"], [command])
+        self.assertIn(error, analysis["log_tail"][0])
+        result = self.call("read_run_events")
+        self.assertEqual(result["events"], analysis["recent_errors"])
+        self.assertIs(result["has_earlier"], False)
+
+    def test_physical_records(self):
+        for data, expected in [(b"\nA", ["", "A"]), (b"A\n", ["A"]), (b"\n", [""]),
+                               (b"A\r\n\r\n", ["A", ""]), (b"A\rB\r", ["A\rB\r"]),
+                               (b"\xff\n\nX", ["\ufffd", "", "X"]),
+                               (b"x\r\n" + b"a"*8191, ["x", "a"*8191]),
+                               ("前\n中".encode() + b"x"*8191, ["前", "中"+"x"*8191])]:
+            self.logger.log_path.write_bytes(data)
+            for n in range(1, len(expected)+2):
+                result = self.call("read_run_log", lines=n)
+                self.assertEqual(result["lines"], expected[-n:])
+                self.assertIs(result["has_earlier"], n < len(expected))
+
+    def test_missing_empty_zero_and_limit(self):
+        for name, path, key, default in [
+            ("read_run_log", self.logger.log_path, "lines", 80),
+            ("read_run_events", self.logger.events_path, "events", 40),
+        ]:
+            missing = self.call(name)
+            self.assertFalse(missing["ok"])
+            self.assertIsNone(missing["has_earlier"])
+            self.assertEqual(missing["requested_lines"], default)
+            path.touch()
+            self.assertIs(self.call(name)["has_earlier"], False)
+            path.write_bytes(b"1\n"*201)
+            for count in (-1, 0, 201):
+                result = self.call(name, lines=count)
+                self.assertEqual(result["requested_lines"], count)
+                self.assertEqual(result["max_lines"], 200)
+                self.assertIs(result["has_earlier"], True)
+                self.assertEqual(len(result[key]), 0 if count <= 0 else 200)
+
+    def test_invalid_and_scalar(self):
+        path = self.logger.events_path
+        path.write_bytes(b"true\r\nbroken\n")
+        self.assertEqual(self.call("read_run_events")["events"], [True, {"raw": "broken"}])
+        self.assertEqual(read_jsonl_tail(path, 2), [{"value": True}, {"raw": "broken"}])
+
+    def test_stop_at_boundary(self):
+        class Reader(BytesIO):
+            total = 0
+
+            def read(self, size=-1):
+                data = super().read(size)
+                self.total += len(data)
+                return data
+
+        for end in (b"\nA", b"\r\nA\r\n"):
+            stream = Reader(b"x"*1000000 + end)
+            with patch.object(Path, "open", return_value=stream):
+                self.assertEqual(tail_lines(self.logger.log_path, 1), ["A"])
+            self.assertEqual(stream.total, 8192)
+
+    def test_isolated_requests(self):
+        self.logger.log("INFO", "first")
+        self.logger.log("INFO", "last")
+        for case in ("log", "baseline", "candidate"):
+            cls = probe.LogTrial if case == "log" else probe.diagnosis.Diagnosis
+            trial = cls(self.root / case, self.entry, self.directory)
+            args = dict(plan_path=str(self.entry), output_dir=str(self.directory), lines=1)
+            if case == "log":
+                for name, options in [(probe.EVENTS, args), (trial.reader, dict(args, lines=2)),
+                                      (trial.reader, dict(args, output_dir=str(self.root)))]:
+                    with self.assertRaises(probe.live.ProbeError):
+                        trial.allowed(name, options)
+            model = probe.loop.ae.OfflineModel()
+            actions = iter([("select_tool_groups", dict(groups=["evidence"])), (trial.reader, args), "done"])
+            model.reply = lambda body: next(actions)
+            with patch.object(probe.diagnosis.base.httpx.Client, "send", lambda c, r, **kw: model.send(r, **kw)):
+                if case == "log":
+                    self.assertTrue(probe.diagnosis.run(trial, "temporary-test-key", False))
+                else:
+                    self.assertTrue(probe.events(trial, "temporary-test-key", case == "candidate"))
+            functions = {t["function"]["name"]: t["function"] for t in model.requests[1]["tools"]}
+            self.assertEqual(set(functions), trial.permitted)
+            self.assertEqual("has_earlier" in functions[trial.reader]["description"], case != "baseline")
+            receipt = model.requests[2]["messages"][-1]
+            self.assertEqual(receipt["tool_call_id"], "call_2")
+            result = json.loads(receipt["content"])
+            if case == "baseline":
+                self.assertNotIn("has_earlier", result)
+            else:
+                self.assertIs(result["has_earlier"], True)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -38,6 +38,32 @@ class OutputIntent(unittest.TestCase):
         self.assertEqual(profile["output_filename"], "plan.json")
         self.assertTrue(_profile_request("导出结果；用 json_value 写 plan.json", "", "")["needs_output"])
 
+    def test_explicit_filename_and_review_feedback(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "plan.json"
+            name = "月度 报表（确认）.txt"
+            (root / "input.txt").write_text("合计", encoding="utf8")
+            steps = [
+                dict(action="read", type="text", path="input.txt", output={"as": "total"}, description="读取合计"),
+                dict(action="write", type="text", path=name, value="{{total}}", description="写出合计"),
+            ]
+            path.write_text(json.dumps(dict(name="demo", automation_type="browser", steps=steps)), encoding="utf8")
+
+            def review(output):
+                return review_plan_quality_tool(root, plan_path=path, user_request="写出合计到 " + name,
+                                                planned_output_path=output)
+
+            self.assertTrue(review(name)["ok"])
+            for invalid in (name + "（包内）", "错误.txt"):
+                result = review(invalid)
+                self.assertFalse(result["ok"])
+                issue = next(i for i in result["issues"] if i["code"] == "missing_requested_output_filename")
+                self.assertEqual(issue["evidence"], invalid)
+            external = review(str(root / name))
+            self.assertEqual(external["next_action"], "run_plan_then_export_local_file")
+            self.assertIn("requires_export_local_file_after_run", [i["code"] for i in external["issues"]])
+
     def test_review(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

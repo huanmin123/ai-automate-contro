@@ -42,13 +42,15 @@ def _run_recovery(project_root: Path, args) -> int:
     try:
         from ai_automate_contro.ai.run_recovery import RunJournal
 
-        journal = RunJournal(project_root)
         if args.recovery_command == "list":
-            payload = {"runs": journal.pending()}
+            payload = {"runs": RunJournal(project_root).pending()}
         elif args.recovery_command == "show":
-            payload = {"run": journal.get(args.run_id)}
+            from ai_automate_contro.ai.run_evidence import local_evidence
+
+            record = RunJournal.lookup(project_root, args.run_id)
+            payload = {"run": record, "local_evidence": local_evidence(record)}
         elif args.recovery_command == "resolve":
-            payload = {"run": journal.reconcile(args.run_id, args.decision, args.evidence)}
+            payload = {"run": RunJournal(project_root).reconcile(args.run_id, args.decision, args.evidence)}
         else:
             raise ValueError(args.recovery_command)
     except Exception as error:
@@ -106,7 +108,15 @@ def _run_cli(project_root: Path, argv: list[str] | None = None) -> int:
             app: AITerminal | None = None
             try:
                 app = AITerminal(project_root, service=args.service, thread_id=args.thread)
-                event_sink = _print_ai_ask_event_jsonl if args.events else None
+                recovery_hint = ""
+
+                def event_sink(event):
+                    nonlocal recovery_hint
+                    if event.kind == "error":
+                        recovery_hint = event.data.get("recovery_hint", "")
+                    if args.events:
+                        _print_ai_ask_event_jsonl(event)
+
                 try:
                     result = app.ask_once(args.message, event_sink=event_sink, acceptance_file=args.acceptance_file)
                 except Exception as error:
@@ -117,13 +127,15 @@ def _run_cli(project_root: Path, argv: list[str] | None = None) -> int:
                                 "thread_id": args.thread,
                                 "error_type": type(error).__name__,
                                 "error": str(error),
-                                "formatted_error": app.format_error_message(error),
+                                "formatted_error": app.format_error_message(error, recovery_hint=recovery_hint),
                                 "checkpoint_path": str(app.checkpoint_path),
                                 "context_state": app._context_state(),
                             },
                             compact=args.compact,
                         )
                         return 1
+                    if recovery_hint:
+                        return print_cli_error(error, project_root=project_root, recovery_hint=recovery_hint)
                     raise
                 if args.acceptance_file is not None:
                     acceptance = result["acceptance"]

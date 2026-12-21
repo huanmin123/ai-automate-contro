@@ -123,7 +123,10 @@ class AITerminalSummarizationMiddleware(SummarizationMiddleware):
             return None
         messages = state["messages"]
         self._ensure_message_ids(messages)
-        result = self.compress_messages(messages, reason="auto", context=state)
+        # This node precedes the model by one graph step.
+        remaining = state.get("remaining_steps")
+        context = dict(state, remaining_steps=remaining - 1) if remaining is not None else state
+        result = self.compress_messages(messages, reason="auto", context=context)
         return result.state_update() if result else None
 
     def compress_messages(

@@ -76,6 +76,60 @@ class References(unittest.TestCase):
         raw = self.sent[-1]["messages"][-2]["tool_calls"][0]["function"]["arguments"]
         self.assertIn("ref", json.loads(raw)["plan_path"])
 
+    def test_evidence_tools_share_current_reference(self):
+        self.plan["steps"] = [dict(action="write", type="text", path="a.txt", value="done")]
+        self.plan_path.write_text(json.dumps(self.plan), encoding="utf8")
+        report, listing, read = "read_latest_run_report", "list_output_artifacts", "read_output_artifact"
+        def check(body):
+            token = ref(body, read)
+            self.assertEqual(ref(body, listing), token)
+            self.assertEqual(ref(body, report), token)
+            self.assertNotIn("anyOf", schema(body, "read_latest_run_state"))
+            return report, dict(plan_path=token)
+        result = self.ask(support.REVIEW_AND_RUN, self.groups, self.validate,
+                          ("review_plan_quality", dict(self.path, user_request="写入 a.txt")),
+                          ("run_plan", self.path), ("select_tool_groups", dict(groups=["evidence"])),
+                          check, lambda b: (listing, dict(plan_path=ref(b, listing), filter_text="a.txt", limit=1)),
+                          lambda b: (read, dict(plan_path=ref(b, read), relative_path="text/a.txt")))
+        run = json.loads(self.sent[-5]["messages"][-1]["content"])
+        self.assertEqual(run["write_receipts"], {
+            "items": [dict(type="text", relative_path="text/a.txt", append=False)], "truncated": False,
+        })
+        report_result, files = [json.loads(b["messages"][-1]["content"]) for b in self.sent[-3:-1]]
+        record = latest_for_source(self.root, self.plan_path)
+        self.assertEqual(Path(report_result["path"]), Path(record["output_dir"]) / "report.md")
+        self.assertTrue(report_result["ok"])
+        self.assertEqual(files["requested_limit"], 1)
+        artifact, = files["artifacts"]
+        self.assertEqual(Path(artifact["path"]), self.plan_path.parent / "output/text/a.txt")
+        self.assertEqual(result["content"], "done")
+
+    def test_evidence_reference_rejection_and_correction(self):
+        report, listing = "read_latest_run_report", "list_output_artifacts"
+        def mixed(body):
+            return [(report, dict(plan_path=json.dumps(ref(body)))), (listing, dict(plan_path=ref(body)))]
+        def retry(body):
+            for message in body["messages"][-2:]:
+                self.assertFalse(json.loads(message["content"])["executed"])
+            return listing, dict(plan_path=ref(body, listing))
+        self.assertTrue(self.ask(support.REVIEW_AND_RUN, self.groups, self.validate, mixed, retry)["ok"])
+        def encoded(body):
+            return listing, dict(plan_path=json.dumps(ref(body, listing)))
+        def corrected(body):
+            feedback = json.loads(body["messages"][-1]["content"])
+            self.assertFalse(feedback["executed"])
+            self.assertIn("JSON 字符串", feedback["error"])
+            return listing, dict(plan_path=ref(body, listing))
+        self.assertTrue(self.ask(support.REVIEW_AND_RUN, self.groups, self.validate, encoded, corrected)["ok"])
+        hidden = self.ask(self.groups, self.validate, ("select_tool_groups", dict(groups=["plan"])),
+                          lambda b: (report, dict(plan_path=ref(b, "read_plan_package"))))
+        self.assertFalse(hidden["executed"])
+        def stale(body):
+            token = ref(body, report)
+            self.plan_path.write_bytes(self.plan_path.read_bytes() + b" ")
+            return report, dict(plan_path=token)
+        self.assertFalse(self.ask(self.groups, self.validate, stale)["executed"])
+
     def test_no_quality_bypass(self):
         result = self.ask(support.REVIEW_AND_RUN, self.groups, self.validate,
                           lambda b: ("run_plan", dict(plan_path=ref(b))))

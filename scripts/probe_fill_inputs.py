@@ -22,6 +22,7 @@ from ai_automate_contro.ai.langgraph_tools import build_langchain_tools
 from ai_automate_contro.ai.plan_quality import compute_plan_signature, review_plan_quality_tool
 from ai_automate_contro.ai.plan_tools import plan_run_hooks
 from ai_automate_contro.ai.run_recovery import RunJournal
+from ai_automate_contro.ai.tool_repair import argument_errors
 from ai_automate_contro.engine.executor import execute_plan
 
 
@@ -155,6 +156,14 @@ class Trial:
                              fields={k: page.locator("#" + k).input_value() for k in self.values})
         ae.ev._save(self.root, "observed", self.observed)
 
+    def check_arguments(self, calls):
+        # Validate the same fixed entry used by run_plan without exposing it to the model.
+        if len(calls) == 1 and calls[0]["name"] == "run_plan":
+            call = calls[0]
+            if set(call["args"]) == {"variable_overrides"}:
+                calls = [dict(call, args=dict(call["args"], plan_path=str(self.entry)))]
+        return argument_errors(calls)
+
     def run_plan(self, variable_overrides: dict[str, str]) -> str:
         """为固定出库查询计划传入本次 shipment 和 zone，执行一次并返回实际 receipt。"""
         require(not self.started and variable_overrides == self.values, "unexpected input or repeat")
@@ -272,6 +281,7 @@ def probe(key, root):
             return guard.guarded(client, request, **kwargs)
 
         with _disable_tracing(), patch.object(httpx.Client, "send", send), \
+                patch.object(ae.terminal, "argument_errors", trial.check_arguments), \
                 patch.object(ae.terminal, "load_ai_terminal_config", return_value=config):
             answer = ae.ask(root, trial.task, trial.tools, prompt=PROMPT)
         require(guard.finished and not guard.failure, "incomplete model turn")

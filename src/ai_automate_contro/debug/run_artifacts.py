@@ -68,11 +68,13 @@ def read_run_log_tool(
     run_output_dir = resolve_run_output_dir(plan_path, output_dir)
     log_path = run_output_dir / "run.log"
     resolved_lines = clamp_count(lines, max_count=MAX_RUN_LOG_LINES)
+    tail, earlier = _optional_tail(log_path, resolved_lines)
     return {
-        "ok": log_path.exists(),
+        "ok": earlier is not None,
         "output_dir": str(run_output_dir),
         "path": str(log_path),
-        "lines": tail_lines(log_path, resolved_lines) if log_path.exists() else [],
+        "lines": tail,
+        "has_earlier": earlier,
         "requested_lines": lines,
         "max_lines": MAX_RUN_LOG_LINES,
     }
@@ -88,18 +90,19 @@ def read_run_events_tool(
     run_output_dir = resolve_run_output_dir(plan_path, output_dir)
     events_path = run_output_dir / "events.jsonl"
     resolved_lines = clamp_count(lines, max_count=MAX_RUN_EVENT_LINES)
+    tail, earlier = _optional_tail(events_path, resolved_lines)
     events: list[Any] = []
-    if events_path.exists():
-        for line in tail_lines(events_path, resolved_lines):
-            try:
-                events.append(json.loads(line))
-            except json.JSONDecodeError:
-                events.append({"raw": line})
+    for line in tail:
+        try:
+            events.append(json.loads(line))
+        except json.JSONDecodeError:
+            events.append({"raw": line})
     return {
-        "ok": events_path.exists(),
+        "ok": earlier is not None,
         "output_dir": str(run_output_dir),
         "path": str(events_path),
         "events": events,
+        "has_earlier": earlier,
         "requested_lines": lines,
         "max_lines": MAX_RUN_EVENT_LINES,
     }
@@ -222,17 +225,37 @@ def read_json_if_exists(path: Path) -> Any | None:
 def tail_lines(path: Path, count: int) -> list[str]:
     if count <= 0:
         return []
+    return _read_tail(path, count)[0]
+
+
+def _optional_tail(path: Path, count: int) -> tuple[list[str], bool | None]:
+    try:
+        return _read_tail(path, count)
+    except FileNotFoundError:
+        return [], None
+
+
+def _read_tail(path: Path, count: int) -> tuple[list[str], bool]:
+    """Count LF boundaries before decoding so Unicode field contents stay intact."""
     block_size = 8192
-    data = b""
+    blocks = []
+    needed = count
     with path.open("rb") as file:
-        file.seek(0, 2)
-        position = file.tell()
-        while position > 0 and data.count(b"\n") <= count:
+        position = file.seek(0, 2)
+        if count <= 0 or not position:
+            return [], bool(position)
+        while position > 0 and needed > 0:
             read_size = min(block_size, position)
             position -= read_size
             file.seek(position)
-            data = file.read(read_size) + data
-    return data.decode("utf-8", errors="replace").splitlines()[-count:]
+            block = file.read(read_size)
+            if not blocks and block.endswith(b"\n"):
+                needed += 1  # A final terminator does not start a new record.
+            needed -= block.count(b"\n")
+            blocks.append(block)
+    data = b"".join(reversed(blocks)).replace(b"\r\n", b"\n")
+    lines = data.removesuffix(b"\n").split(b"\n")[-count:]
+    return [line.decode("utf-8", errors="replace") for line in lines], needed <= 0
 
 
 def read_text_preview(path: Path, *, max_bytes: int) -> tuple[str, bool]:

@@ -59,6 +59,12 @@ class Tests(unittest.TestCase):
             def offline():
                 yield "update_work_plan", dict(work, goal=dict(objective="筛选", acceptance=["导出合计"]))
                 yield "select_tool_groups", dict(groups=["browser"])
+                request = self.model.requests[-1]
+                receipt = request["messages"][-1]
+                self.assertEqual(receipt["tool_call_id"], "call_2")
+                expected = ["select_tool_groups", "update_work_plan", "inspect_web_page"]
+                self.assertEqual(json.loads(receipt["content"])["tools"], expected)
+                self.assertEqual([t["function"]["name"] for t in request["tools"]], expected)
                 yield "inspect_web_page", dict(url=url, wait_ms=0)
                 yield "select_tool_groups", dict(groups=["plan", "execution"])
                 yield "create_plan_package", dict(package_path=str(t.path.parent), name="accounts",

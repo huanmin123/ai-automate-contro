@@ -51,6 +51,97 @@ class RecoveryCliTests(unittest.TestCase):
         self.assertIn("核实内容冲突", conflict["error"])
         self.assertEqual(self.invoke("show", "r1")["run"], resolved)
 
+    def test_show_does_not_initialize_project(self):
+        self.root = self.root / "uninitialized"
+        error = self.invoke("show", "missing", ok=False)
+        self.assertEqual(error["error_type"], "OperationalError")
+        self.assertFalse(self.root.exists())
+
+    def reserve(self, name="demo", run_id="r2"):
+        source = self.root / name / "plan.json"
+        entry = source.parent / "output/debug/injected-plan/plan.json"
+        directory = entry.parent / "output" / ("test-" + run_id)
+        directory.mkdir(parents=True)
+        self.snapshot = dict(plan_path=str(entry.resolve()), output_dir=str(directory.resolve()),
+                             run_name="test", status="passed")
+        self.state = directory / "state.json"
+        self.result = directory / "result.json"
+        return self.journal.reserve(run_id=run_id, source=source, entry=entry, signature="sig",
+                                    output_dir=directory, thread_id="thread", turn_id="turn", call_id=run_id)
+
+    def test_read_during_execution_and_after_interruption(self):
+        with self.reserve():
+            self.state.write_text(json.dumps(dict(self.snapshot, status="waiting")), encoding="utf8")
+            show = self.invoke("show", "r2")
+            self.assertEqual(show["run"]["status"], "running")
+            snapshot = show["local_evidence"]
+            self.assertEqual(snapshot["state"]["data"]["status"], "waiting")
+            self.assertEqual(snapshot["result"]["error_type"], "FileNotFoundError")
+            self.result.write_text(json.dumps(dict(self.snapshot, run_name="other")), encoding="utf8")
+            self.assertEqual(self.invoke("show", "r2")["local_evidence"]["differences"], ["run_name", "status"])
+            for path in (self.state, self.result):
+                path.write_text(json.dumps(self.snapshot), encoding="utf8")
+        before = self.journal.pending()
+        show = self.invoke("show", "r2")
+        self.assertEqual(show["run"]["status"], "unknown")
+        self.assertIsNone(show["run"]["decision"])
+        snapshot = show["local_evidence"]
+        self.assertEqual(snapshot["differences"], [])
+        self.assertIn("独立核实", snapshot["notice"])
+        for key in ("state", "result"):
+            self.assertEqual(snapshot[key]["data"], self.snapshot)
+        self.assertEqual(before, self.journal.pending())
+
+    def test_bad_file_does_not_hide_other_evidence(self):
+        with self.reserve():
+            self.result.write_text(json.dumps(self.snapshot), encoding="utf8")
+        for bad in ("{", "[]", '{"status":"passed","status":"passed"}', '{"status":NaN}',
+                    json.dumps(dict(self.snapshot, plan_path=str(self.root / "plan.json"))),
+                    json.dumps(dict(self.snapshot, output_dir="other")), json.dumps(dict(self.snapshot, status="ok")),
+                    json.dumps(dict(self.snapshot, run_name=" "))):
+            with self.subTest(bad=bad):
+                self.state.write_text(bad, encoding="utf8")
+                evidence = self.invoke("show", "r2")["local_evidence"]
+                self.assertTrue(evidence["state"]["error"])
+                self.assertNotIn("data", evidence["state"])
+                self.assertEqual(evidence["result"]["data"], self.snapshot)
+        self.state.write_text(json.dumps(self.snapshot), encoding="utf8")
+        self.result.write_text(json.dumps(dict(self.snapshot, status="running")), encoding="utf8")
+        evidence = self.invoke("show", "r2")["local_evidence"]
+        self.assertIn("error", evidence["result"])
+        self.assertEqual(evidence["state"]["data"], self.snapshot)
+
+    def test_invalid_json_values_do_not_break_cli_output(self):
+        with self.reserve():
+            self.result.write_text(json.dumps(self.snapshot), encoding="utf8")
+        prefix = json.dumps(self.snapshot)[:-1]
+        for tail in ('"extra":1e999', '"extra":"\\ud800"', '"extra":NaN', '"status":"passed"'):
+            with self.subTest(tail=tail):
+                self.state.write_bytes((prefix + "," + tail + "}").encode())
+                show = self.invoke("show", "r2")
+                json.dumps(show, ensure_ascii=False, allow_nan=False).encode("utf8")
+                evidence = show["local_evidence"]
+                self.assertIn("error", evidence["state"])
+                self.assertEqual(evidence["result"]["data"], self.snapshot)
+                self.assertEqual(show["run"]["status"], "unknown")
+
+    def test_misdirected_files_and_wrong_directory(self):
+        invalid = self.invoke("show", "r1")["local_evidence"]
+        self.assertEqual(invalid["result"]["error_type"], "ValueError")
+        with self.reserve():
+            self.state.write_text(json.dumps(self.snapshot), encoding="utf8")
+            try:
+                self.result.symlink_to(self.state)
+            except NotImplementedError:
+                self.skipTest("symlink unavailable")
+            except OSError as error:
+                if getattr(error, "winerror", None) == 1314:
+                    self.skipTest("symlink privilege unavailable")
+                raise
+        evidence = self.invoke("show", "r2")["local_evidence"]
+        self.assertEqual(evidence["result"]["error_type"], "ValueError")
+        self.assertEqual(evidence["state"]["data"], self.snapshot)
+
     def test_parent_options_and_message_text(self):
         for opts in (["--thread", "demo"], ["--service=default"]):
             with self.subTest(opts=opts):

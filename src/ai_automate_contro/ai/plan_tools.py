@@ -11,6 +11,7 @@ from uuid import uuid4
 from ai_automate_contro.ai.run_recovery import RunBlocked
 from ai_automate_contro.ai.run_turn import RECOVERY, current_turn
 from ai_automate_contro.app.runtime_config import plan_roots_for_project
+from ai_automate_contro.engine.actions.files import observe_writes
 from ai_automate_contro.engine.executor import execute_plan
 from ai_automate_contro.plans.loader import detect_document_type, load_plan
 from ai_automate_contro.plans.packages import (
@@ -296,6 +297,19 @@ def run_plan_tool(
     entry = resolve_plan_path(plan_path)
     run_id = uuid4().hex
     allocated: Path | None = None
+    items: list[dict[str, Any]] = []
+    receipts = {"items": items, "truncated": False}
+
+    def record_write(run_dir: Path, path: Path, category: str, append: bool, match: bool | None) -> None:
+        if allocated is None or run_dir != allocated or not path.is_relative_to(allocated.parent):
+            return
+        if len(items) >= 20:
+            receipts["truncated"] = True
+            return
+        item = {"type": category, "relative_path": path.relative_to(allocated.parent).as_posix(), "append": append}
+        if match is not None:
+            item["matches_previous_text_extract"] = match
+        items.append(item)
 
     def remember_directory(directory: Path, _logger: Any) -> None:
         nonlocal allocated
@@ -318,7 +332,7 @@ def run_plan_tool(
             if run_event_handler is None:
                 run_event_handler = lambda event: turn.terminal._handle_plan_run_event("propose_debug_fix", event)
         execution = turn.execution(root, entry, directory, run_id) if turn else nullcontext()
-        with execution as outcome:
+        with execution as outcome, observe_writes(record_write):
             result = execute_plan(
                 document,
                 root,
@@ -344,11 +358,13 @@ def run_plan_tool(
             "ok": False,
             "run_id": run_id,
             "error": str(error),
+            "write_receipts": receipts,
             "latest_state": _current_run_state(allocated, entry, name),
         }
     return {
         "ok": result.status == "passed",
         "run_id": run_id,
+        "write_receipts": receipts,
         "result": result.to_dict(),
     }
 

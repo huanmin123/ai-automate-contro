@@ -99,6 +99,16 @@ class AITerminal(
     VerificationMixin,
     AITerminalStateMixin,
 ):
+    @property
+    def graph_recursion_limit(self) -> int:
+        if self._configured_graph_limit is not None:
+            return self._configured_graph_limit
+        return 128 if self._acceptance is not None else 160
+
+    @graph_recursion_limit.setter
+    def graph_recursion_limit(self, limit: int) -> None:
+        self._configured_graph_limit = limit
+
     def __init__(self, project_root: Path, *, service: str = "default", thread_id: str = "default") -> None:
         self.project_root = project_root.resolve()
         assert_ripgrep_available()
@@ -106,7 +116,9 @@ class AITerminal(
         self.model_name = str(self.config.service_config["model"])
         self.context_budget = ContextBudget.from_config(self.config.service_config)
         self._request_budgets: dict[str, dict[str, int]] = {}
-        self.graph_recursion_limit = int(self.config.service_config.get("graph_recursion_limit", 128))
+        self._configured_graph_limit: int | None = None
+        if "graph_recursion_limit" in self.config.service_config:
+            self.graph_recursion_limit = int(self.config.service_config["graph_recursion_limit"])
         self.thread_id = thread_id
         self._current_turn_text: str | None = None
         self._current_turn_id: int = 0
@@ -241,6 +253,8 @@ class AITerminal(
                 turn.final_stop = stream.finish == "stop"
                 calls = response.result[-1].tool_calls
                 turn.plan_offer = offered
+                remaining = request.state.get("remaining_steps")
+                turn.next_model_steps = remaining - 4 if remaining is not None else None
                 expanded = []
                 errors = {}
                 for call in calls:
@@ -272,7 +286,8 @@ class AITerminal(
             call = plan_reference.expand(self, request.tool_call, turn.plan_offer if turn else None)
             if call is not request.tool_call:
                 request = request.override(tool_call=call)
-            result = handle_group_call(request, handler, self.summary_middleware)
+            result = handle_group_call(request, handler, self.summary_middleware,
+                                       next_model_steps=turn.next_model_steps if turn else None)
             if result is not None:
                 return result
             if request.tool_call["name"] == "update_work_plan":
@@ -400,17 +415,20 @@ class AITerminal(
     def _emit_system_output(self, value: Any) -> None:
         self._emit_event(AITerminalEvent("system_output", text=str(value)))
 
-    def _emit_error(self, msg: object) -> None:
-        text = self.format_error_message(msg)
+    def _emit_error(self, msg: object, *, recovery_hint: str = "") -> None:
+        text = self.format_error_message(msg, recovery_hint=recovery_hint)
+        data = {}
+        if recovery_hint:
+            data["recovery_hint"] = recovery_hint
         self._last_error = text
         self._emit_activity("遇到错误，准备停止或等待处理", category="review", phase="failed", source_kind="error")
-        self._emit_event(AITerminalEvent("error", text=text))
+        self._emit_event(AITerminalEvent("error", text=text, data=data))
 
-    def format_error_message(self, msg: object) -> str:
-        text = format_error_for_terminal(msg, project_root=self.project_root)
+    def format_error_message(self, msg: object, *, recovery_hint: str = "") -> str:
+        text = format_error_for_terminal(msg, project_root=self.project_root, suggest_fix=not recovery_hint)
         if isinstance(msg, BaseException) and is_external_ai_service_error(msg):
             text = self._format_ai_service_error(text)
-        return text
+        return f"{text}\n{recovery_hint}" if recovery_hint else text
 
     def _format_ai_service_error(self, text: str) -> str:
         service = getattr(self.config, "service_name", "default")
@@ -875,7 +893,7 @@ class AITerminal(
         except Exception as error:
             self._finish_agent_turn(turn_id, error=str(error))
             self._sync_current_session_index()
-            self._emit_error(error)
+            self._emit_error(error, recovery_hint=current_turn.get().recovery_hint())
             return
 
         if not self._finish_agent_turn(turn_id):
@@ -933,7 +951,8 @@ class AITerminal(
                 self._finish_agent_turn(turn_id, error=str(error))
                 self._last_error = str(error)
                 self._sync_current_session_index()
-                self._emit_error(error)
+                hint = current_turn.get().recovery_hint() if acceptance_file is None else ""
+                self._emit_error(error, recovery_hint=hint)
                 self.emit_client_status_snapshot()
                 raise
             finally:

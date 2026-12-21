@@ -10,7 +10,11 @@ from pydantic import BaseModel
 from ai_automate_contro.ai import terminal_tools
 from ai_automate_contro.ai.plan_quality import review_plan_quality_tool
 from ai_automate_contro.ai.compression_recall import read_compression_archive_tool
-from ai_automate_contro.ai.file_search import grep_project_text_tool, read_project_file_slice_tool
+from ai_automate_contro.ai.file_search import (
+    grep_project_text_tool,
+    read_action_handbook_tool,
+    read_project_file_slice_tool,
+)
 from ai_automate_contro.ai.plan_tools import (
     create_plan_package_tool,
     import_plan_resource_file_tool,
@@ -40,6 +44,7 @@ from ai_automate_contro.ai.tool_schemas import (
     PatchDebugWorkspaceJsonArgs,
     PrepareFailureDebugWorkspaceArgs,
     ProposeDebugFixArgs,
+    ReadActionHandbookArgs,
     ReadCompressionArchiveArgs,
     ReadDebugWorkspaceArgs,
     ReadLatestRunReportArgs,
@@ -183,6 +188,13 @@ AI_TERMINAL_TOOL_SPECS: dict[str, ToolSpec] = {
         GenerateDebugPatchArgs,
         "比较 source-copy/ 和 injected-plan/ 生成 patch.diff；返回补丁元数据，不返回完整正文。",
     ),
+    "read_action_handbook": ToolSpec(
+        "core",
+        read_action_handbook_tool,
+        ReadActionHandbookArgs,
+        "按动作名一次读取多份手册开头。已知动作名优先合并查询，无需先搜目录。按需用返回的 path 和 next_line 续读。",
+        requires_project_root=True,
+    ),
     "grep_project_text": ToolSpec(
         "core",
         grep_project_text_tool,
@@ -220,7 +232,7 @@ AI_TERMINAL_TOOL_SPECS: dict[str, ToolSpec] = {
         "evidence",
         terminal_tools.list_output_artifacts_tool,
         ListOutputArtifactsArgs,
-        "列出当前 plan 包 output/ 目录下的文件。",
+        "查找当前计划包 output/ 下的文件。路径已知直接用 read_output_artifact，查找文件或需要清单时再列目录。",
     ),
     "list_plan_packages": ToolSpec(
         "plan",
@@ -266,7 +278,7 @@ AI_TERMINAL_TOOL_SPECS: dict[str, ToolSpec] = {
         "evidence",
         terminal_tools.read_latest_run_report_tool,
         ReadLatestRunReportArgs,
-        "读取最近运行输出中的 report.md。",
+        "需要运行概况时读取最新 report.md。核对所属运行，空报告不能证明成功。已核实且无变化迹象时不重复读取。",
     ),
     "read_latest_run_state": ToolSpec(
         "evidence",
@@ -278,7 +290,7 @@ AI_TERMINAL_TOOL_SPECS: dict[str, ToolSpec] = {
         "evidence",
         terminal_tools.read_output_artifact_tool,
         ReadOutputArtifactArgs,
-        "读取包内产物片段。plan_path 用运行返回的 result.plan_path，relative_path 相对 output/。未知路径先 list_output_artifacts。核对实际路径、截断标志和本次写出证据。",
+        "读取包内产物片段。plan_path 用运行返回的 result.plan_path，relative_path 相对 output/。未知路径先 list_output_artifacts。核对实际路径、截断标志和本次写出证据。交付原文时，若已核实本次写出和完整内容且无其他待核事项，无需额外查报告或目录。",
     ),
     "read_plan_package": ToolSpec(
         "plan",
@@ -318,13 +330,13 @@ AI_TERMINAL_TOOL_SPECS: dict[str, ToolSpec] = {
         "evidence",
         terminal_tools.read_run_events_tool,
         ReadRunEventsArgs,
-        "读取运行输出中的 events.jsonl。",
+        "读取本次 events.jsonl 尾部。has_earlier=false 表示已到文件首，文件未变无需再读。未见记录不能证明动作未发生，区分操作顺序与根因。",
     ),
     "read_run_log": ToolSpec(
         "evidence",
         terminal_tools.read_run_log_tool,
         ReadRunLogArgs,
-        "读取运行输出中的 run.log。",
+        "读取本次 run.log 尾部。has_earlier=false 表示已到文件首，文件未变无需再读。日志缺少记录不能证明动作未发生。",
     ),
     "remove_schedule": ToolSpec(
         "schedule",
@@ -344,7 +356,7 @@ AI_TERMINAL_TOOL_SPECS: dict[str, ToolSpec] = {
         "execution",
         terminal_tools.run_plan_tool,
         RunPlanArgs,
-        "运行 plan 包，前置必须通过 validate_plan 和 review_plan_quality。成功后核对写出文件用 evidence 组 read_output_artifact 和 result.plan_path。result.output_dir 指向本次运行证据目录。",
+        "运行 plan 包，前置必须通过 validate_plan 和 review_plan_quality。成功后用 evidence 组 read_output_artifact 核对文件，复用 result.plan_path 和 write_receipts.items 中的 relative_path。result.output_dir 指向本次运行证据目录。",
         requires_project_root=True,
     ),
     "run_schedule_now": ToolSpec(

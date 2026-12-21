@@ -10,6 +10,7 @@ import unittest
 import test_terminal_requests as offline
 from ai_automate_contro.ai.run_recovery import RunJournal
 from ai_automate_contro.app.cli import run_cli
+from ai_automate_contro.engine.executor import execute_plan
 
 
 TASK = "核验账户总额"
@@ -198,6 +199,22 @@ class AcceptanceBrowser(unittest.TestCase):
         config = self.plan_path.with_name("config.json")
         config.write_text('{"post_run_inspection":{"enabled":true}}', encoding="utf8")
         self.check_run("blocked")
+
+    def test_page_is_observed_before_cleanup(self):
+        self.prepare()
+        observed = []
+
+        def sample(state):
+            page = state.require_session("test").require_page("main")
+            observed.append((page, page.is_closed(), page.locator("#total").inner_text()))
+
+        result = execute_plan(self.plan, self.root, plan_path=self.plan_path,
+                              browser_observation_handler=sample, log_echo=False)
+        self.assertEqual(result.status, "passed")
+        (page, closed, text), = observed
+        self.assertFalse(closed)
+        self.assertEqual(text, "100")
+        self.assertTrue(page.is_closed())
 
 
 if __name__ == "__main__":

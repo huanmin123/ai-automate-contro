@@ -80,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.recovery_parser = recovery
     commands = recovery.add_subparsers(dest="recovery_command", required=True)
     commands.add_parser("list", help="列出项目内未结运行。")
-    show = commands.add_parser("show", help="查看运行记录。")
+    show = commands.add_parser("show", help="只读查询账本及本次运行的状态和结果，不解除阻断。")
     show.add_argument("run_id")
     resolve = commands.add_parser("resolve", help="仅在业务核实未生效或已补偿后解除阻断。", allow_abbrev=False)
     resolve.add_argument("run_id")

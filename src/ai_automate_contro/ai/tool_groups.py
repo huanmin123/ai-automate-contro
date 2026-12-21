@@ -29,7 +29,7 @@ def _error(call, reason: str) -> ToolMessage:
                        content=json.dumps({"ok": False, "error": reason}, ensure_ascii=False))
 
 
-def handle_group_call(request, handler, middleware):
+def handle_group_call(request, handler, middleware, *, next_model_steps=None):
     """Return None for normal dispatch. All calls in a batch see its original state."""
     call, state = request.tool_call, request.state
     name = call["name"]
@@ -48,7 +48,9 @@ def handle_group_call(request, handler, middleware):
         selection = select_tool_groups(groups=SelectToolGroupsArgs.model_validate(call["args"]).groups)
         receipt = ToolMessage(name=name, tool_call_id=call["id"],
                               content=json.dumps(selection, ensure_ascii=False, indent=2))
-        system, tools = middleware.request_inputs({**state, "active_tool_groups": selection["groups"]})
+        system, tools = middleware.request_inputs({
+            **state, "active_tool_groups": selection["groups"], "remaining_steps": next_model_steps,
+        })
         messages = [*state["messages"], receipt]
         start = middleware.budget.cutoff(messages, 0)
         retained = middleware.history_view(messages[start:], tools)

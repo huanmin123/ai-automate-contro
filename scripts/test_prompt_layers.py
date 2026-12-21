@@ -38,6 +38,24 @@ class PromptLayers(unittest.TestCase):
         actual = self.agent.client_status_snapshot()["context_window"]["last_request"]
         self.assertEqual(actual["system_tokens"], self.agent.context_budget.estimate(system, [], []).system_tokens)
 
+    def test_default_graph_can_finish_past_128(self):
+        self.assertEqual(self.agent._graph_config()["recursion_limit"], 160)
+        self.turn(*[choose("browser") for _ in range(34)])
+        checkpoint = self.agent.graph.get_state(self.agent._graph_config())
+        self.assertGreater(checkpoint.metadata["step"], 128)
+        self.assertLessEqual(checkpoint.metadata["step"], 160)
+        self.assertIn("本轮图步数即将耗尽", self.sent[-1]["messages"][0]["content"])
+
+    def test_default_graph_still_stops(self):
+        from langgraph.errors import GraphRecursionError
+
+        self.replies = [choose("browser")] * 45
+        with self.assertRaises(GraphRecursionError):
+            self.agent.ask_once("probe")
+        checkpoint = self.agent.graph.get_state(self.agent._graph_config())
+        self.assertEqual(checkpoint.metadata["step"], 160)
+        self.assertTrue(self.replies)
+
     def test_graph_closing_notice(self):
         marker = "本轮图步数即将耗尽"
         self.agent.graph_recursion_limit = 24
@@ -56,6 +74,30 @@ class PromptLayers(unittest.TestCase):
         self.turn()
         self.assertNotIn(marker, self.sent[-1]["messages"][0]["content"])
 
+    def test_closing_previews_match_actual_request(self):
+        from unittest.mock import patch
+
+        middleware = self.agent.summary_middleware
+        original = middleware.request_inputs
+        previews = []
+        def capture(state):
+            system, tools = original(state)
+            previews.append((system.content, [t.name for t in tools]))
+            return system, tools
+
+        with patch.object(middleware, "request_inputs", capture):
+            for limit, calls in [(11, 1), (12, 1), (24, 4), (25, 4)]:
+                with self.subTest(limit=limit):
+                    self.agent.graph_recursion_limit = limit
+                    previews.clear()
+                    self.turn(*[choose("browser") for _ in range(calls)])
+                    sent = (self.sent[-1]["messages"][0]["content"],
+                            [t["function"]["name"] for t in self.sent[-1].get("tools", [])])
+                    # Last selection preflight and next automatic compression preview.
+                    self.assertEqual(len(previews), 1 + 2 * calls)
+                    self.assertTrue(previews[-2] == sent, "selection preview differs")
+                    self.assertTrue(previews[-1] == sent, "compression preview differs")
+
     def test_handbook_tool_arguments(self):
         self.turn()
         request = self.sent[-1]
@@ -63,6 +105,17 @@ class PromptLayers(unittest.TestCase):
         docs = {t["function"]["name"]: t["function"]["description"] for t in request["tools"]}
         self.assertIn("root_path", docs["grep_project_text"])
         self.assertIn("path", docs["read_project_file_slice"])
+
+    def test_literal_pipe_and_alternatives(self):
+        from ai_automate_contro.ai.file_search import grep_project_text_tool
+
+        path = self.root / "choices.txt"
+        path.write_text("a|b\na\nb\n", encoding="utf8")
+        args = dict(root_path=path.name, pattern="a|b")
+        literal = grep_project_text_tool(self.root, **args)
+        regex = grep_project_text_tool(self.root, **args, literal=False)
+        self.assertEqual([row["line"] for row in literal["matches"]], [1])
+        self.assertEqual([row["line"] for row in regex["matches"]], [1, 2, 3])
 
     def test_artifact_guidance_after_group_selection(self):
         self.turn(("select_tool_groups", {"groups": ["execution", "evidence"]}))
@@ -73,6 +126,9 @@ class PromptLayers(unittest.TestCase):
         docs = {t["function"]["name"]: t["function"]["description"] for t in request["tools"]}
         self.assertIn("result.plan_path", docs["run_plan"])
         self.assertIn("relative_path", docs["read_output_artifact"])
+        self.assertIn("路径已知直接", docs["list_output_artifacts"])
+        self.assertIn("无变化迹象", docs["read_latest_run_report"])
+        self.assertIn("无需额外查报告", docs["read_output_artifact"])
 
     def test_browser_session_guidance(self):
         self.turn(("select_tool_groups", {"groups": ["plan", "execution"]}))

@@ -21,7 +21,7 @@ AI 终端工具是 plan 级能力，只服务创建、管理、运行、调试�
 - 参数必须能被 Pydantic schema 表达；不要在工具里接受随意结构再自行猜测。
 - 多余参数默认拒绝，避免模型把不受控字段传入执行层。
 - 工具只能返回结构化结果，不输出需要模型再解析的长文本协议。
-- 读取文本证据必须渐进式：默认返回结构、路径、大小或尾部摘要；需要正文时先用 `grep_project_text` 通过 `rg` 定位，再用 `read_project_file_slice` 读取小范围行段。
+- 读取文本证据必须渐进式。已知动作名时用 `read_action_handbook` 限量读取对应原文，需要续读时按返回路径和行号切片。其他文本默认返回结构、路径、大小或尾部摘要；需要正文时先用 `grep_project_text` 通过 `rg` 定位，再用 `read_project_file_slice` 读取小范围行段。
 - `grep_project_text` 只支持 `ripgrep` 的 `rg` 命令；缺失时必须提示用户安装或经用户确认后帮助安装，不能用 Windows 内置搜索兜底。
 - plan action 的运行证据和中间产物必须限制在当前 plan 包、debug workspace 或当前 plan 的 `output/` 约束内。
 - 用户明确要求最终交付物写到 Downloads、桌面或绝对路径时，使用 `export_local_file` 写入最终文件，或从当前 plan `output/` 复制已生成产物；不要要求用户手动复制。

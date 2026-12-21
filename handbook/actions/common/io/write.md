@@ -6,6 +6,10 @@
 
 `write` 是统一写文件组件。能共用同一组核心参数的写入能力都放在这里，通过 `type` 控制输出格式。
 
+AI 终端的 `run_plan` 会在 `write_receipts.items` 列出本次前 20 次写出的相对路径。用 `relative_path` 定位文件，仍需检查实际内容。追加模式可能包含旧数据。
+
+同层前一步为 `extract type=text`，接着非追加写文本时，`matches_previous_text_extract` 表示传给文件的字符串与页面提取文本是否完全相同。常量碰巧相同也会匹配。仍须读回文件、核对业务要求，不能凭此判断数据来源或业务成功。
+
 ## 必填字段
 
 - `action`: 固定写成 `write`

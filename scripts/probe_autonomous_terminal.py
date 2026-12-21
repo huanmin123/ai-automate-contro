@@ -15,7 +15,9 @@ from langchain_openai.chat_models.base import _convert_message_to_dict
 import probe_account_agent as live
 import probe_terminal_loop as loop
 from ai_automate_contro.ai.langgraph_tools import _json_safe_tool_payload
+from ai_automate_contro.ai import terminal_tool_registry as registry
 from ai_automate_contro.ai.context_budget import ContextBudget
+from ai_automate_contro.ai.plan_reference import encoded_reference
 from ai_automate_contro.ai.run_turn import current_turn
 from ai_automate_contro.debug.fill_binding import _check_path
 
@@ -241,6 +243,12 @@ class Transport(live.AccountTransport):
                 and set(body) <= {"parallel_tool_calls", "model", "stream", "max_completion_tokens", "temperature", "messages", "tools"}
                 and (body["messages"], body["tools"]) == expected, "unapproved terminal payload")
 
+    def reject_reference(self, name, identifier, args):
+        raise live.ProbeError("unoffered plan reference")
+
+    def reference_metadata(self, request, name, identifier):
+        return {}
+
     def check_reply(self, request, data):
         # Require a single complete final event before trusting any decoded fields.
         require(len(re.findall(rb"(?m)^data: *\[DONE\]\r?$", data)) == 1
@@ -260,8 +268,9 @@ class Transport(live.AccountTransport):
                 identifier += call.get("id") or ""
                 parts.setdefault(call["index"], []).append(call["function"].get("arguments") or "")
         self.responses += 1
+        metadata = self.reference_metadata(request, names[0], identifier) if len(names) == 1 else {}
         save(self.trial.root, f"reply-{self.responses:02}", dict(
-            names=names, finish=finish, done=True, arguments={i: "".join(v) for i, v in parts.items()}))
+            names=names, finish=finish, done=True, arguments={i: "".join(v) for i, v in parts.items()}, **metadata))
         require(len(names) <= 1, "parallel reply")
         require(finish == ("tool_calls" if names else "stop"), "unfinished stream")
         if names:
@@ -278,18 +287,36 @@ class Transport(live.AccountTransport):
             # A rejected batch can reach the next request without invoking a tool.
             self.trial.expected_reference = None
             value = args.get("plan_path") if isinstance(args, dict) else None
+            if "offer" in metadata and encoded_reference(value):
+                require(metadata["offer"] and identifier.strip(), "unoffered encoded reference")
+                return self.reject_reference(names[0], identifier, args)
             if isinstance(value, dict):
                 tools = json.loads(request.content)["tools"]
                 spec = next(t["function"] for t in tools if t["function"]["name"] == names[0])
                 variants = spec["parameters"]["properties"].get("plan_path", {}).get("anyOf", [])
                 ref = self.reference
-                require(ref is not None and value == {"ref": ref.token}
+                require(ref is not None
                         and any(v.get("properties", {}).get("ref", {}).get("enum") == [ref.token]
                                 for v in variants), "unoffered plan reference")
+                if value != {"ref": ref.token}:
+                    return self.reject_reference(names[0], identifier, args)
                 args = dict(args, plan_path=ref.path)
                 self.trial.expected_reference = (names[0], ref.path)
                 save(self.trial.root, f"reference-{self.responses:02}", dict(ref=ref.token, plan_path=ref.path))
             self.trial.allowed(names[0], args)
+
+
+@contextmanager
+def isolated_catalog(allowed):
+    """Keep selection previews and receipts aligned with this process's filtered tools."""
+    original = registry.model_tool_names
+    names = frozenset(allowed)
+
+    def visible(groups):
+        return [name for name in original(groups) if name in names]
+
+    with patch.object(registry, "model_tool_names", visible):
+        yield
 
 
 @contextmanager
@@ -334,7 +361,7 @@ def session(trial, transport):
 
     config = live.AITerminalConfig("probe", dict(model=live.MODEL, api_key="probe-placeholder", base_url=live.BASE,
                                                  timeout_seconds=60, max_retries=0, max_output_tokens=live.LIMIT))
-    with loop._disable_tracing(), patch.object(terminal, "build_langchain_tools", tools), \
+    with isolated_catalog(TOOLS), loop._disable_tracing(), patch.object(terminal, "build_langchain_tools", tools), \
             patch.object(terminal, "load_ai_terminal_config", return_value=config), \
             patch.object(ContextBudget, "estimate", capture), patch.object(loop.Locator, "fill", short_fill), \
             patch.object(loop.plan_tools, "execute_plan", instrument), \

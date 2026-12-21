@@ -18,7 +18,8 @@ ISSUERS = frozenset({
     "review_plan_quality", "validate_debug_plan", "run_debug_plan",
 })
 TARGETS = frozenset({
-    "validate_plan", "review_plan_quality", "run_plan", "read_plan_package", "read_output_artifact",
+    "validate_plan", "review_plan_quality", "run_plan", "read_plan_package",
+    "read_latest_run_report", "list_output_artifacts", "read_output_artifact",
 })
 
 

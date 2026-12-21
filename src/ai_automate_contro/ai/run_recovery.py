@@ -127,6 +127,14 @@ class RunJournal:
             raise KeyError(run_id)
         return dict(row)
 
+    @classmethod
+    def lookup(cls, project_root: Path, run_id: str) -> dict:
+        """Read an existing journal without bootstrapping a project or acquiring a lease."""
+        path = project_root.resolve() / ".keygen" / "ai-runs.sqlite"
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            return cls._get(db, run_id)
+
     def get(self, run_id: str) -> dict:
         with self._transaction(read_only=True) as db:
             return self._get(db, run_id)

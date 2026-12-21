@@ -69,6 +69,13 @@ class GrepProjectTextArgs(ToolArgsModel):
     max_matches: int = Field(default=50, description="最大命中数；工具会限幅。")
 
 
+class ReadActionHandbookArgs(ToolArgsModel):
+    automation_type: Literal["browser", "desktop"] = Field(description="当前执行线，同时提供通用动作。")
+    actions: list[Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$")]] = Field(
+        min_length=1, max_length=8, description="一次列出需要核对的 action 名，不能传 type、路径或文件名。",
+    )
+
+
 class ReadProjectFileSliceArgs(ToolArgsModel):
     path: str = Field(..., description="项目相对路径，或项目根内绝对路径。")
     start_line: int = Field(default=1, description="起始行，1-based。")

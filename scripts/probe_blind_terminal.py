@@ -16,6 +16,7 @@ import probe_autonomous_terminal as base
 from probe_autonomous_terminal import live, loop, require, save, terminal
 from ai_automate_contro.ai.tool_repair import argument_errors
 from ai_automate_contro.ai.plan_reference import TARGETS, encoded_reference
+from ai_automate_contro.ai.prompts.terminal import BROWSER_INSTRUCTIONS
 
 
 BOOKS = (
@@ -27,7 +28,7 @@ BOOKS = (
 TOOLS = set("""
 select_tool_groups update_work_plan inspect_web_page create_plan_package write_plan_package_file
 read_plan_package validate_plan review_plan_quality run_plan read_latest_run_report
-read_output_artifact list_output_artifacts read_project_file_slice grep_project_text
+read_output_artifact list_output_artifacts read_project_file_slice grep_project_text read_action_handbook
 """.split())
 FIELDS = {
     ("open_browser", None): {"name", "headed", "browser_type", "use_profile"},
@@ -121,8 +122,82 @@ def plan_issues(plan, url, inputs):
 
 
 class BlindTransport(base.Transport):
+    browser_recorded = False
+    grep_recorded = False
+
+    def reference_metadata(self, request, name, identifier):
+        if name not in TARGETS:
+            return {}
+        offer = None
+        tools = json.loads(request.content)["tools"]
+        for tool in tools:
+            spec = tool["function"]
+            if spec["name"] != name or self.reference is None:
+                continue
+            variants = spec["parameters"]["properties"].get("plan_path", {}).get("anyOf", [])
+            if any(v.get("properties", {}).get("ref", {}).get("enum") == [self.reference.token]
+                   for v in variants):
+                offer = dict(ref=self.reference.token, plan_path=self.reference.path)
+        return dict(id=identifier, offer=offer)
+
+    def reject_reference(self, name, identifier, args):
+        # Only the production argument checker may see this call. Never resolve it.
+        value = args["plan_path"]
+        require(name in TARGETS and (encoded_reference(value) or not value or (
+            set(value) == {"ref"} and isinstance(value["ref"], str)
+            and re.fullmatch("[0-9a-f]{8}", value["ref"])
+        )), "unoffered plan reference")
+        checked = dict(args, plan_path=self.reference.path)
+        require(not self.trial.allowed(name, checked) and not argument_errors([
+            dict(id=identifier, name=name, args=checked)
+        ]), "invalid call with rejected reference")
+        self.trial.pending_rejection = (identifier, name, args)
+        if encoded_reference(value):
+            self.pending_offer = dict(ref=self.reference.token, plan_path=self.reference.path)
+            return
+        save(self.trial.root, f"rejected-reference-{self.responses:02}",
+             dict(id=identifier, name=name, args=args))
+
+    def verify_rejection(self, messages):
+        identifier, name, args = self.trial.pending_rejection
+        assistant, result = messages[-2:]
+        calls = assistant.get("tool_calls", [])
+        require(assistant["role"] == "assistant" and len(calls) == 1 and calls[0]["id"] == identifier
+                and calls[0]["function"]["name"] == name
+                and json.loads(calls[0]["function"]["arguments"], object_pairs_hook=loop.ae._unique) == args
+                and result["role"] == "tool" and result["tool_call_id"] == identifier,
+                "missing rejected reference pair")
+        feedback = json.loads(result["content"], object_pairs_hook=loop.ae._unique)
+        require(feedback.get("tool") == name and feedback.get("error_type") == "invalid_arguments"
+                and feedback.get("ok") is False and feedback.get("executed") is False,
+                "missing rejected reference feedback")
+        if encoded_reference(args["plan_path"]):
+            save(self.trial.root, f"rejected-string-{self.responses:02}",
+                 dict(offer=self.pending_offer, pair=[assistant, result]))
+            self.pending_offer = None
+        self.trial.pending_rejection = None
+
     def check_body(self, body):
         super().check_body(body)
+        messages = body["messages"]
+        if not self.grep_recorded:
+            for tool in body["tools"]:
+                if tool["function"]["name"] == "grep_project_text":
+                    save(self.trial.root, "grep-request", dict(number=self.responses + 1, tool=tool))
+                    self.grep_recorded = True
+                    break
+        if not self.browser_recorded and any(t["function"]["name"] == "inspect_web_page" for t in body["tools"]):
+            if BROWSER_INSTRUCTIONS in messages[0]["content"]:
+                save(self.trial.root, "browser-request", dict(number=self.responses + 1, instructions=BROWSER_INSTRUCTIONS))
+                self.browser_recorded = True
+        if len(messages) >= 2 and messages[-1].get("role") == "tool":
+            calls = messages[-2].get("tool_calls", [])
+            if len(calls) == 1 and calls[0]["function"]["name"] == "run_plan":
+                require(calls[0]["id"] == messages[-1]["tool_call_id"], "unpaired run result")
+                if json.loads(messages[-1]["content"]).get("ok") is True:
+                    save(self.trial.root, f"sent-run-{self.responses:02}", messages[-2:])
+        if self.trial.pending_rejection is not None:
+            self.verify_rejection(body["messages"])
         self.trial.reference_tools = {
             t["function"]["name"] for t in body["tools"]
             if t["function"]["name"] in TARGETS and
@@ -182,6 +257,7 @@ class Trial(base.Trial):
         self.repeats = 0
         self.dispatch_lock = Lock()
         self.reference_tools = set()
+        self.pending_rejection = None
         self.task = (
             f"在 {url} 完成以下任务。{case.request}\n"
             f"请自主创建浏览器自动化包 {self.path.parent.as_posix()} 并实际运行一次。"
@@ -199,6 +275,17 @@ class Trial(base.Trial):
 
         if name == "inspect_web_page":
             require(args.get("url") == self.url and not args.get("headed"), "outside page")
+        if name == "read_action_handbook":
+            if args.get("automation_type") != "browser":
+                return "当前任务只允许浏览器执行线"
+            actions = args.get("actions")
+            if not isinstance(actions, list) or not all(isinstance(item, str) for item in actions):
+                return "手册动作名列表无效"
+            handbook = self.root / "handbook"
+            for path in (handbook / "actions").rglob("*.md"):
+                if path.stem in actions:
+                    require(path.resolve() == path and path.relative_to(handbook).as_posix() in BOOKS,
+                            "outside handbook")
         if name in {"read_project_file_slice", "grep_project_text"}:
             key = "path" if name == "read_project_file_slice" else "root_path"
             path = args.get(key, ".")
@@ -248,6 +335,7 @@ class Trial(base.Trial):
         return None
 
     def invoke(self, name, handler, /, **args):
+        require(self.pending_rejection is None, "rejected reference reached dispatch")
         require(not encoded_reference(args.get("plan_path")), "encoded reference reached dispatch")
         error = self.allowed(name, args)
         if self.expected_reference is not None:
@@ -334,7 +422,7 @@ def session(trial, transport):
 
     config = live.AITerminalConfig("blind", dict(model=live.MODEL, api_key="probe-placeholder",
         base_url=live.BASE, timeout_seconds=60, max_retries=0, max_output_tokens=live.LIMIT))
-    with loop._disable_tracing(), patch.object(terminal, "build_langchain_tools", tools), \
+    with base.isolated_catalog(TOOLS), loop._disable_tracing(), patch.object(terminal, "build_langchain_tools", tools), \
             patch.object(terminal, "argument_errors", trial.batch_errors), \
             patch.object(terminal, "load_ai_terminal_config", return_value=config), \
             patch.object(base.ContextBudget, "estimate", capture), \
@@ -360,6 +448,7 @@ def run(root, case, key, *, sender=None):
             with session(trial, transport) as agent:
                 result = agent.ask_once(trial.task)
             require(not transport.failure, transport.failure)
+            require(trial.pending_rejection is None, "unverified reference rejection")
             answer = result["assistant_message"]
             save(root, "answer", answer)
             report = trial.score(answer)

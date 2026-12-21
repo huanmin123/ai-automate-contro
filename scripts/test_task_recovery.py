@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 import test_acceptance_guard as guard
 from test_terminal_requests import REVIEW_AND_RUN
@@ -43,10 +44,21 @@ class TaskRecovery(unittest.TestCase):
 
     def request(self, agent, *calls):
         self.replies = [*calls, "done"]
-        agent.ask_once("检查现场")
+        middleware = agent.summary_middleware
+        original = middleware.request_inputs
+        previews = []
+
+        def capture(state):
+            system, tools = original(state)
+            previews.append(system.content)
+            return system, tools
+
+        with patch.object(middleware, "request_inputs", capture):
+            agent.ask_once("检查现场")
         system = self.sent[-1]["messages"][0]["content"]
-        preview, _ = agent.summary_middleware.request_inputs(agent._context_state())
-        self.assertEqual(system, preview.content)
+        self.assertEqual(system, previews[-1])
+        after, _ = original(agent._context_state())
+        self.assertNotIn("当前入口参数示例", after.content)
         return system
 
     def reserve(self, source):

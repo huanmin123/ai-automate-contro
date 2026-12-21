@@ -164,8 +164,21 @@ class PairedRuns(unittest.TestCase):
             return "old receipt"
         return json.loads(last["content"])["receipt"]
 
+    def test_local_input_schema_binding(self):
+        from types import SimpleNamespace
+
+        trial = SimpleNamespace(entry=self.root / "plan.json")
+        call = dict(id="id", name="run_plan", args=dict(variable_overrides={"zone": "Z"}))
+        self.assertEqual(probe.Trial.check_arguments(trial, [call]), {})
+        self.assertNotIn("plan_path", call["args"])
+        for calls in ([call, dict(call, id="other")], [dict(call, args={"variable_overrides": 1})],
+                      [dict(call, args=dict(call["args"], unexpected=True))]):
+            self.assertIn("id", probe.Trial.check_arguments(trial, calls))
+
     def test_business_pair(self):
+        original = probe.ae.terminal.argument_errors
         report = probe.probe("canary-key", self.root)
+        self.assertIs(probe.ae.terminal.argument_errors, original)
         self.assertTrue(report["ok"], report)
         self.assertEqual(report["baseline"]["failed_runs"], 1)
         self.assertEqual(report["experiment"]["failed_runs"], 0)

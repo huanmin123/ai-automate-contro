@@ -74,7 +74,9 @@ def grep_project_text_tool(
         "--max-filesize",
         "1M",
         "--max-count",
-        str(resolved_max_matches),
+        # Inspect one extra hit, and keep matches inside the last context window
+        # classified as matches even when rg reaches its per-file limit.
+        str(resolved_max_matches + max(1, resolved_context_lines)),
     ]
     if literal:
         args.append("-F")
@@ -104,7 +106,8 @@ def grep_project_text_tool(
     matches: list[dict[str, Any]] = []
     match_count = 0
     truncated = False
-    for raw_line in completed.stdout.splitlines():
+    last_match = None
+    for raw_line in completed.stdout.split("\n"):
         if not raw_line:
             continue
         event = json.loads(raw_line)
@@ -112,6 +115,16 @@ def grep_project_text_tool(
         if event_type not in {"match", "context"}:
             continue
         data = event.get("data", {})
+        if last_match is not None:
+            if event_type == "match":
+                truncated = True
+            if (data["path"] != last_match["path"]
+                    or data["line_number"] > last_match["line_number"] + resolved_context_lines):
+                if truncated:
+                    break
+                continue
+            if event_type == "match":
+                continue
         path_text = str(data.get("path", {}).get("text", ""))
         path = path_from_text(path_text).resolve()
         line_text = str(data.get("lines", {}).get("text", "")).rstrip("\r\n")
@@ -124,11 +137,10 @@ def grep_project_text_tool(
         }
         if event_type == "match":
             match_count += 1
+            if match_count == resolved_max_matches:
+                last_match = data
             entry["submatches"] = data.get("submatches", [])
         matches.append(entry)
-        if match_count >= resolved_max_matches:
-            truncated = True
-            break
 
     return {
         "ok": True,
@@ -248,6 +260,48 @@ def assert_ripgrep_available() -> None:
             ),
             verify=["rg --version"],
         )
+
+
+def read_action_handbook_tool(
+    project_root: str | Path, *, automation_type: str, actions: list[str],
+) -> dict[str, Any]:
+    """Look up short, line-addressable previews without accepting model-supplied paths."""
+    from ai_automate_contro.plans.validation_rules import ACTIONS_BY_AUTOMATION_TYPE, COMMON_ACTIONS
+
+    root = Path(project_root).resolve()
+    base = root / "handbook" / "actions"
+    eligible = ACTIONS_BY_AUTOMATION_TYPE[automation_type]
+    matches: dict[str, list[Path]] = {name: [] for name in actions}
+    for group in ("common", automation_type):
+        directory = base / group
+        if directory.resolve() != directory:
+            raise ValueError(f"动作手册目录不能通过链接重定向：{directory}")
+        for path in directory.rglob("*.md"):
+            name = path.stem
+            if name not in matches or name not in eligible or (name in COMMON_ACTIONS) != (group == "common"):
+                continue
+            if path.resolve() != path:
+                raise ValueError(f"动作手册不能通过链接重定向：{path}")
+            if path.is_file():
+                matches[name].append(path)
+
+    pages = []
+    for name, paths in matches.items():
+        if not paths:
+            message = "此执行线没有该动作" if name not in eligible else "未找到动作手册"
+            pages.append(dict(action=name, ok=False, error=message))
+        elif len(paths) > 1:
+            pages.append(dict(action=name, ok=False, error="动作手册路径不唯一",
+                              candidates=sorted(p.relative_to(root).as_posix() for p in paths)))
+        else:
+            page = read_project_file_slice_tool(root, path=paths[0], line_count=61, max_bytes=4096)
+            rows = page["lines"]
+            # A byte-limited row must be reread from its start, including a partial 61st row.
+            resume = 61 if len(rows) > 60 else (len(rows) if page["truncated"] else None)
+            pages.append(dict(action=name, ok=True, path=paths[0].relative_to(root).as_posix(),
+                              lines=[row["text"] for row in rows[:60]],
+                              truncated=resume is not None, next_line=resume))
+    return dict(ok=all(page["ok"] for page in pages), automation_type=automation_type, pages=pages)
 
 
 def read_project_file_slice_tool(

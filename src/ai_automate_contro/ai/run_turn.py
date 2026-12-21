@@ -183,6 +183,7 @@ class RunTurn:
         self.lock = Lock()
         self.closed = False
         self.started = False
+        self._run_ids: list[str] = []
         self.final_stop = False
         self.finished = False
         self.business_calls = 0
@@ -190,7 +191,18 @@ class RunTurn:
         self.pending_plan_check = False
         self.plan_reference = None
         self.plan_offer = None
+        self.next_model_steps = None
         self.successes = []
+
+    def recovery_hint(self) -> str:
+        with self.lock:
+            ids = tuple(self._run_ids)
+        if not ids:
+            return ""
+        return "\n".join([
+            "本轮已进入计划执行，禁止自动重试。请在同一项目中核实运行。",
+            *(f"python main.py ai recovery show {run_id}" for run_id in ids),
+        ])
 
     def cancelled(self):
         return self.closed or self.stop.is_set()
@@ -216,6 +228,7 @@ class RunTurn:
                 if self.cancelled():
                     raise RunBlocked("终端运行轮次已停止。")
                 self.started = True
+                self._run_ids.append(run_id)
                 self.final_stop = False
             outcome = {}
             try:

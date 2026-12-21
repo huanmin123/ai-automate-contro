@@ -53,6 +53,38 @@ class AcceptanceGuard(unittest.TestCase):
             code = run_cli(self.root, ["ai", "ask", "--message", TASK, *options])
         return code, output.getvalue()
 
+    def test_effective_graph_limit(self):
+        from unittest.mock import patch
+        from langgraph.errors import GraphRecursionError
+
+        for configured in (None, 12):
+            with self.subTest(configured=configured):
+                if configured:
+                    path = self.root / "plans/config.json"
+                    config = json.loads(path.read_text(encoding="utf8"))
+                    config["ai_services"]["default"]["graph_recursion_limit"] = configured
+                    path.write_text(json.dumps(config), encoding="utf8")
+                agent = self.terminal()
+                observed = []
+                invoke = agent._invoke_agent_text
+
+                def capture(*args):
+                    observed.append((agent._graph_config()["recursion_limit"],
+                                     agent.client_status_snapshot()["context_window"]["graph_recursion_limit"]))
+                    return invoke(*args)
+
+                self.replies = [CLAIM]
+                with patch.object(agent, "_invoke_agent_text", capture):
+                    agent.ask_once(TASK, acceptance_file=self.path)
+                self.assertEqual(observed, [(configured or 128, configured or 128)])
+                self.assertEqual(agent._graph_config()["recursion_limit"], configured or 160)
+                self.assertEqual(agent.client_status_snapshot()["context_window"]["graph_recursion_limit"],
+                                 configured or 160)
+                if configured:
+                    self.replies = [("select_tool_groups", {"groups": ["browser"]})] * 8
+                    with self.assertRaises(GraphRecursionError):
+                        agent.ask_once("probe")
+
     def test_cli_claim_without_execution(self):
         self.replies = [CLAIM] * 3
         options = ("--acceptance-file", str(self.path))

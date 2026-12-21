@@ -6,7 +6,7 @@
 
 1. 先读 [计划结构](./计划结构.md)，确认 plan 包、`automation_type`、变量、输出和子计划规则。
 2. 根据 `automation_type` 进入 [浏览器自动化](./browser/README.md) 或 [桌面控制](./desktop/README.md)。
-3. 写 step 时进入 [Action 手册索引](./actions/README.md)，只读对应执行线和通用 action。
+3. 写 step 时进入 [Action 手册索引](./actions/README.md)，只读对应执行线和通用 action。AI 终端已知动作名时可直接用 `read_action_handbook`，传入 `automation_type` 和最多 8 个动作名组成的 `actions` 数组。若返回 `next_line`，可用 `read_project_file_slice` 传对应 `path` 和 `start_line` 续读。
 4. 需要最小样例时读 [第一个计划示例](./第一个计划示例.md)。
 
 如果只是想从常见场景快速开始，先看项目功能文档里的场景模板 Cookbook。模板生成后仍按本手册修改 `plan.json`。

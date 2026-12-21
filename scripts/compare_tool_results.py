@@ -52,7 +52,15 @@ class Comparison(support.TerminalRequests):
                 events.append(dict(kind=event.kind, **event.data))
 
         view = nullcontext() if folded else patch("ai_automate_contro.ai.terminal.fold_tool_results", original_view)
-        with closing(support.AITerminal(self.root, thread_id="offline")) as agent, view:
+        # Keep issued references in the full schema comparison, paired across arms.
+        def paired_token(size):
+            self.assertEqual(size, 4)
+            report["issued"] += 1
+            return report["issued"].to_bytes(size, "big").hex()
+
+        report["issued"] = 0
+        tokens = patch("ai_automate_contro.ai.plan_reference.token_hex", side_effect=paired_token)
+        with closing(support.AITerminal(self.root, thread_id="offline")) as agent, view, tokens:
             start = perf_counter()
             try:
                 answer = agent.ask_once("查找 seed，校验计划并回读搜索原文。", event_sink=record)
@@ -128,6 +136,8 @@ def compare():
             # Preserve identical absolute paths in grep output while isolating both databases.
             (case.root / ".keygen").rename(case.root / "control-state")
             folded = case.measure(True, after)
+            case.assertGreater(before["issued"], 0)
+            case.assertEqual(before["issued"], after["issued"])
             case.assertEqual(original, folded)
             case.assertEqual(before["events"], after["events"])
             case.assertEqual(before["request_body_bytes"][:3], after["request_body_bytes"][:3])

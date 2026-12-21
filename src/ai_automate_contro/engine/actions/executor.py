@@ -61,20 +61,24 @@ class ActionExecutor:
         self.state = state
         self.conditions = ConditionEvaluator(state)
         self._top_level_step: int | None = None
+        self.previous_text_extract: str | None = None
 
     def run(self, steps: list[dict[str, Any]]) -> None:
         # Recursive runs belong to the same step in the main plan.
         parent_step = self._top_level_step
+        # A sub-plan, branch or loop iteration starts a separate sequence.
+        self.previous_text_extract = None
         try:
             for index, raw_step in enumerate(steps, start=1):
                 self._raise_if_interrupted()
                 self._top_level_step = parent_step or index
-                self._run_step(raw_step)
+                self.previous_text_extract = self._run_step(raw_step)
                 self._raise_if_interrupted()
         finally:
+            self.previous_text_extract = None
             self._top_level_step = parent_step
 
-    def _run_step(self, raw_step: dict[str, Any]) -> None:
+    def _run_step(self, raw_step: dict[str, Any]) -> str | None:
         self._raise_if_interrupted()
         action = raw_step["action"]
         step = self._prepare_step(raw_step)
@@ -95,7 +99,7 @@ class ActionExecutor:
         self._ensure_action_allowed(action)
 
         try:
-            handler(step)
+            value = handler(step)
         except Exception as error:
             failure_capture.capture_failure_state(
                 self.state,
@@ -117,6 +121,7 @@ class ActionExecutor:
 
         self.state.logger.log("info", f"step {step_number} finished", **step_fields, step_summary=step_summary)
         self.state.state_writer.mark_step_finished(**step_fields)
+        return value if action == "extract" and step["type"] == "text" else None
 
     def _raise_if_interrupted(self) -> None:
         checker = getattr(self.state, "interrupt_requested", None)

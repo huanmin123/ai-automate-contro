@@ -11,6 +11,7 @@ import test_acceptance_browser as browser
 import test_acceptance_guard as guard
 import test_acceptance_stream as stream
 import test_work_plan_progress as batches
+from ai_automate_contro.ai.image_attachments import ImageAttachment
 from ai_automate_contro.client.backend import AITerminalBackend
 
 
@@ -163,7 +164,9 @@ class VerifyTerminal(unittest.TestCase):
             self.rejected(self.request)
         finally:
             self.agent._finish_agent_turn(turn)
-        with patch.object(self.agent, "_pending_attachments", [object()]):
+        path = self.root / "pending.png"
+        attachment = ImageAttachment(str(path), path, path.name, "image/png", 1)
+        with patch.object(self.agent, "_pending_attachments", [attachment]):
             self.rejected(self.request)
         self.replies = [guard.APPROVE]
         self.turn("test")

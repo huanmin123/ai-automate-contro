@@ -57,7 +57,17 @@ class PromptComparison(Comparison):
         view = nullcontext() if layered else patch(
             "ai_automate_contro.ai.terminal_context.line_instructions", return_value=BOTH
         )
-        with view, closing(support.AITerminal(self.root, thread_id="offline")) as agent:
+        # Issue the same sequence in each arm, retaining references in the full comparison.
+        issued = 0
+
+        def paired_token(size):
+            nonlocal issued
+            self.assertEqual(size, 4)
+            issued += 1
+            return issued.to_bytes(size, "big").hex()
+
+        tokens = patch("ai_automate_contro.ai.plan_reference.token_hex", side_effect=paired_token)
+        with view, tokens, closing(support.AITerminal(self.root, thread_id="offline")) as agent:
             start = perf_counter()
             try:
                 answer = agent.ask_once(prompt, event_sink=record)

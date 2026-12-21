@@ -1,5 +1,8 @@
 """Exercise ordinary turn settlement through the real offline agent and executor."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import json
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -11,6 +14,10 @@ from ai_automate_contro.ai import plan_tools, terminal
 from ai_automate_contro.ai.context_budget import ContextBudget
 from ai_automate_contro.ai.run_recovery import RunJournal
 from ai_automate_contro.ai.terminal import AITerminal
+from ai_automate_contro.ai.run_turn import RunTurn, current_turn, plan_call
+from ai_automate_contro.ai.run_recovery import RunBlocked
+from ai_automate_contro.app.cli import run_cli
+from langgraph.errors import GraphRecursionError
 
 
 class TurnRecovery(unittest.TestCase):
@@ -52,6 +59,119 @@ class TurnRecovery(unittest.TestCase):
         directory = self.execute.call_args.kwargs["output_dir"]
         record = RunJournal(self.root).get(directory.name.split("-")[-1])
         self.assertEqual(record["status"], "completed")
+
+    def test_recursion_after_execution_and_fresh_turn(self):
+        self.agent.graph_recursion_limit = 20
+        self.replies.extend([("select_tool_groups", {"groups": ["browser"]})] * 14)
+        events = []
+        with self.assertRaises(GraphRecursionError) as caught:
+            self.agent.ask_once(guard.TASK, event_sink=events.append)
+        pending = self.unknown()
+        error, = [e for e in events if e.kind == "error"]
+        command = "python main.py ai recovery show " + pending["run_id"]
+        self.assertEqual(error.text.count(command), 1)
+        self.assertIn(command, error.data["recovery_hint"])
+        self.assertNotIn(command, str(caught.exception))
+        self.assertIn(str(caught.exception), error.text)
+        events.clear()
+        self.replies = ["disconnect"]
+        with self.assertRaises(httpx.ReadError):
+            self.agent.ask_once(guard.TASK, event_sink=events.append)
+        error, = [e for e in events if e.kind == "error"]
+        self.assertNotIn("recovery_hint", error.data)
+        self.assertNotIn(command, error.text)
+        self.assertEqual(self.unknown(), pending)
+
+    def test_interactive_disconnect(self):
+        events = []
+        self.replies.append("disconnect")
+        self.agent.run_event_turn(guard.TASK, events.append)
+        error, = [e for e in events if e.kind == "error"]
+        self.assertIn("offline stream interrupted", error.text)
+        self.assertEqual(error.text.count("ai recovery show " + self.unknown()["run_id"]), 1)
+
+    def cli_disconnect(self, *options):
+        self.replies.append("disconnect")
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(run_cli(self.root, ["ai", "ask", "--message", guard.TASK, *options]), 1)
+        pending = self.unknown()
+        command = "python main.py ai recovery show " + pending["run_id"]
+        evidence = StringIO()
+        with redirect_stdout(evidence):
+            self.assertEqual(run_cli(self.root, command.split()[2:]), 0)
+        self.assertEqual(json.loads(evidence.getvalue())["run"], pending)
+        self.assertEqual(self.unknown(), pending)
+        return out.getvalue(), err.getvalue(), command
+
+    def test_cli_json(self):
+        out, err, command = self.cli_disconnect("--json")
+        self.assertEqual(err, "")
+        result = json.loads(out)
+        self.assertEqual(result["error_type"], "ReadError")
+        self.assertEqual(result["error"], "offline stream interrupted")
+        self.assertEqual(result["formatted_error"].count(command), 1)
+        self.assertIn("禁止自动重试", result["formatted_error"])
+
+    def test_permission_failure_after_execution(self):
+        invoke = AITerminal._invoke_agent_text
+
+        def fail_after_reply(agent, *args):
+            invoke(agent, *args)
+            raise PermissionError("checkpoint denied")
+
+        self.assertIn("工作目录后重试", self.agent.format_error_message(PermissionError("checkpoint denied")))
+        self.replies.append("done")
+        out = StringIO()
+        with patch.object(AITerminal, "_invoke_agent_text", fail_after_reply), redirect_stdout(out):
+            self.assertEqual(run_cli(self.root, ["ai", "ask", "--message", guard.TASK,
+                                                "--events", "--json", "--compact"]), 1)
+        *events, result = map(json.loads, out.getvalue().splitlines())
+        event, = [e for e in events if e["event"] == "error"]
+        self.assertEqual(result["error_type"], "PermissionError")
+        self.assertEqual(result["error"], "checkpoint denied")
+        self.assertEqual(event["text"], result["formatted_error"])
+        self.assertNotIn("工作目录后重试", event["text"])
+        self.assertIn("ai recovery show " + self.unknown()["run_id"], event["text"])
+
+    def test_cli_plain(self):
+        out, err, command = self.cli_disconnect()
+        self.assertEqual(out, "")
+        self.assertIn("offline stream interrupted", err)
+        self.assertEqual(err.count(command), 1)
+        self.assertNotIn("设置环境变量后重试", err)
+
+    def test_cli_events(self):
+        out, err, command = self.cli_disconnect("--events")
+        error, = [e for e in map(json.loads, out.splitlines()) if e["event"] == "error"]
+        self.assertEqual(error["text"].count(command), 1)
+        self.assertIn(command, error["data"]["recovery_hint"])
+        self.assertEqual(err.count(command), 1)
+
+    def test_multiple_sources_exclude_refused_reservation(self):
+        turn = RunTurn(self.agent, Event())
+        token = current_turn.set(turn)
+        try:
+            for name in ("first", "second", "refused"):
+                entry = self.plan_path
+                if name == "second":
+                    entry = self.root / "plans/other/plan.json"
+                    entry.parent.mkdir()
+                    entry.write_bytes(self.plan_path.read_bytes())
+                with plan_call({"name": "run_plan", "id": name}, "thread", "turn"):
+                    execution = turn.execution(self.root, entry, entry.parent / "output" / name, name)
+                    if name == "refused":
+                        with self.assertRaises(RunBlocked), execution:
+                            self.fail("reserved twice")
+                    else:
+                        with execution as outcome:
+                            outcome["passed"] = name == "first"
+            self.assertEqual(turn.recovery_hint().splitlines()[1:], [
+                "python main.py ai recovery show first", "python main.py ai recovery show second",
+            ])
+        finally:
+            current_turn.reset(token)
+            turn.close(False)
 
     def test_same_source_different_call(self):
         self.replies.extend([self.run_call, "done"])

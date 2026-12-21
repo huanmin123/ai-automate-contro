@@ -3,9 +3,10 @@ from __future__ import annotations
 from typing import Any
 
 from ai_automate_contro.engine.output_contract import publish_step_output
+from .files import observing_writes
 
 
-def action_extract(executor: Any, step: dict[str, Any]) -> None:
+def action_extract(executor: Any, step: dict[str, Any]) -> str | None:
     extract_type = step["type"]
     value: Any
     if extract_type == "text":
@@ -62,6 +63,7 @@ def action_extract(executor: Any, step: dict[str, Any]) -> None:
         output_as=step.get("output", {}).get("as", "") if isinstance(step.get("output"), dict) else "",
         value=value,
     )
+    return value if extract_type == "text" and observing_writes() else None
 
 
 def _extract_table_value(executor: Any, step: dict[str, Any]) -> list[Any]:

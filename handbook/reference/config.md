@@ -223,16 +223,16 @@ step 上显式字段优先级高于 profile。
 
 配置可以直接写 `api_key`，也可以通过 `api_key_env` 读取环境变量。
 
-[浏览器表单输入预检](../../docs/architecture/AI终端与交互式执行架构.md#浏览器表单输入预检)发现缺口时，`review_plan_quality` 返回 `required_fill_inputs`。普通 AI 终端的 `run_plan` 可按本次授权用 `variable_overrides` 补齐，缺键时在派发前停止。独立验收禁止临时覆盖，须先准备自足计划。提交条件见[浏览器验收](../../docs/develop/运行说明.md#验收已有浏览器计划)和 [Windows 桌面验收](../../docs/develop/运行说明.md#windows-桌面验收)。
+浏览器表单输入预检发现缺口时，`review_plan_quality` 返回 `required_fill_inputs`。普通 AI 终端的 `run_plan` 可按本次授权用 `variable_overrides` 补齐，缺键时在派发前停止。独立验收禁止临时覆盖，须先准备自足计划。浏览器验收应核对目标网址、页面和期望内容，Windows 桌面验收应核对目标窗口、进程和控件。仅提交已授权的计划，保留目标页面或窗口到运行结束。以整轮验收裁决为准，单次工具成功和模型自述都不能证明验收通过。
 
 AI 终端工作计划随当前线程保存，可用 `/plan` 查看。一次模型回复只提交一次完整计划，空列表清空。更新失败时保留上次计划。
 
-对单一工具操作，可在当前工作计划步骤中填写 `complete_on` 对象，例如 `{"tool":"validate_plan","plan_path":"plans/demo/plan.json"}`。仅支持 `validate_plan`、`review_plan_quality` 和 `run_plan`，须满足[同轮成功条件](../../docs/architecture/AI终端与交互式执行架构.md#工作计划状态)。业务验收和人工确认应单列，不能自动完成。
+对单一工具操作，可在当前工作计划步骤中填写 `complete_on` 对象，例如 `{"tool":"validate_plan","plan_path":"plans/demo/plan.json"}`。仅支持 `validate_plan`、`review_plan_quality` 和 `run_plan`，只有在创建或替换工作计划的同一线程、同一轮中，当前进行中的步骤匹配本批唯一调用、绑定路径与请求和结果指向同一计划且操作明确成功时，才会自动推进。业务验收和人工确认应单列，不能自动完成。
 
 每个服务的模型能力只设置 `context_window_tokens`（默认 128000）、`max_output_tokens`（默认 4096）和可选 `reasoning_effort`（none、minimal、low、medium、high、xhigh）。前两项为正整数，最大输出须小于窗口，同时用于预留和实际请求。思考级别省略时不发送，显式设置时应用不再补默认温度。显式温度仍交给 SDK，部分模型的 SDK 会调整温度。请按服务支持的参数填写。旧的输出预留和图片估算键不再生效。热态 `/status` 展示三项设置和最近一次主请求的窗口估算。
 
-AI 终端按当前任务选择[工具组](../../docs/architecture/AI终端提示词与上下文策略.md#主请求工具分组)，工具预算按当次实际列表估算。切换工具组不会执行计划或批准补丁。
+AI 终端按当前任务选择工具组，默认提供核心工具、计划和执行工具。选组成功后从下一次请求生效，按当次实际工具列表估算上下文。切换工具组不会执行计划或批准补丁。
 
 历史工具结果带 `_folded` 时，用 `read_compression_archive` 传入其中的 `arguments` 读取原始 JSON 字符串。压缩恢复记录中的超长用户文本和补丁结果也可按 `arguments` 分页读取。模式为 `tool_result`，`result_id` 标识当前线程中的原文。终端自动注入线程，CLI 需要指定 `thread_id`。按 Unicode 码点从 `offset=0` 开始，`limit` 默认 2048，范围 1 到 4096。按 `next_offset` 继续并顺序拼接 `text`，末页为 null。起点等于 `total_chars` 时返回空页，超出时报错。不要重复执行原操作来补齐内容。
 
-终端和专项 AI 仅保留自动化需要的[运行证据](../../docs/functions/AI能力重构设计.md#自动化运行边界)。
+终端和专项 AI 不计价、不统计使用量。模型服务返回的原始响应按本地证据约定保存，运行、轮次和工具调用标识用于验收与中断恢复。
