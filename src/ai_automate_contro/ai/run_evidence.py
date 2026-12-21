@@ -16,6 +16,13 @@ def _invalid_number(value: str):
     raise ValueError(f"无效 JSON 数值 {value}")
 
 
+def read_evidence_json(path: Path) -> object:
+    data = json.loads(path.read_bytes(), object_pairs_hook=unique_fields, parse_constant=_invalid_number)
+    # Reject exponent overflow and lone surrogates before using either report.
+    json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return data
+
+
 def _read(record: dict, filename: str, statuses: set[str]) -> dict:
     entry = Path(record["entry"])
     directory = Path(record["output_dir"])
@@ -28,9 +35,7 @@ def _read(record: dict, filename: str, statuses: set[str]) -> dict:
             raise ValueError("运行目录与实际入口或运行编号不符")
         if path.resolve(strict=True) != path or not stat.S_ISREG(path.lstat().st_mode):
             raise ValueError(f"运行证据不是原目录中的普通文件 {path}")
-        data = json.loads(path.read_bytes(), object_pairs_hook=unique_fields, parse_constant=_invalid_number)
-        # Isolate exponent overflow and lone surrogates before rendering the combined response.
-        json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        data = read_evidence_json(path)
         if (not isinstance(data, dict) or data.get("plan_path") != record["entry"]
                 or data.get("output_dir") != record["output_dir"]
                 or not isinstance(data.get("run_name"), str) or not data["run_name"].strip()

@@ -7,6 +7,20 @@ import unittest
 import probe_blind_terminal as p
 
 
+def plan_batch(arguments, *, reverse=False, duplicate=False, done=True):
+    calls = [dict(index=i, id="same" if duplicate else f"pair_{i}", type="function",
+                  function=dict(name=name, arguments=raw))
+             for i, (name, raw) in enumerate(reversed(arguments) if reverse else arguments)]
+    head = dict(id="session_pair", object="chat.completion.chunk", model="offline", created=1)
+    frames = [dict(head, choices=[dict(index=0, delta=dict(role="assistant", tool_calls=calls), finish_reason=None)]),
+              dict(head, choices=[dict(index=0, delta={}, finish_reason="tool_calls")])]
+    return ("".join("data: " + json.dumps(f) + "\n\n" for f in frames)
+            + ("data: [DONE]\n\n" if done else "")).encode()
+
+
+BROKEN_PLAN = [("update_work_plan", '{"items": [}'), ("select_tool_groups", '{"groups":["plan"]}')]
+
+
 def stock_plan(url):
     return dict(name="report", automation_type="browser", steps=[
         dict(action="open_browser", name="main", description="打开浏览器"),
@@ -83,10 +97,83 @@ class BlindTests(unittest.TestCase):
                                 for m in p.terminal.rejected_batch(calls, errors)))
         self.assertFalse(self.t.batch_errors([good, dict(good, id="b")]))
         transport.check_reply(req, batch())
+
         for line in (1, 2):
             self.t.invoke(name, lambda **kw: json.dumps({"ok": True}), path="handbook/README.md", start_line=line)
         self.assertEqual([p.loop.read(self.root / f"tool-{n:02}.json")["args"]["start_line"]
                           for n in (1, 2)], [1, 2])
+
+    def test_repair_session_pair_through_real_graph(self):
+        p.prepare(self.root)
+        transport = p.BlindTransport("fake-isolated-secret", self.t)
+        model = p.loop.ae.OfflineModel()
+        corrected = dict(items=[dict(title="查询", status="in_progress")],
+                         goal=dict(objective="查询", acceptance=["保存库存"]))
+        replies = iter([("update_work_plan", corrected), ("select_tool_groups", {"groups": ["plan"]}), "done"])
+        model.reply = lambda body: next(replies)
+
+        def send(client, request, **kwargs):
+            if transport.responses == 0:
+                return p.base.httpx.Response(200, request=request, content=plan_batch(BROKEN_PLAN))
+            if transport.responses == 1:
+                self.assertEqual(self.t.trace, [])
+                self.assertTrue((self.root / "plan-repair-01.json").exists())
+            return model.send(request)
+
+        transport.send = send
+        with p.session(self.t, transport) as agent:
+            result = agent.ask_once(self.t.task)
+        self.assertEqual(result["assistant_message"], "done")
+        self.assertIsNone(self.t.pending_rejection)
+        self.assertEqual([t["name"] for t in self.t.trace], ["update_work_plan", "select_tool_groups"])
+        self.assertTrue(all(t["result"]["ok"] for t in self.t.trace))
+        self.assertIn("raw_arguments", model.requests[0]["messages"][-1]["content"])
+        for message in model.requests[1]["messages"]:
+            if message["role"] == "tool":
+                self.assertNotIn("raw_arguments", json.loads(message["content"]))
+
+    def test_repair_pair_is_narrow_and_must_be_verified(self):
+        transport = p.BlindTransport("fake-isolated-secret", self.t)
+        req = p.base.httpx.Request("POST", p.live.BASE, json={
+            "tools": [{"function": {"name": name}} for name, _ in BROKEN_PLAN]})
+        missing = p.base.httpx.Request("POST", p.live.BASE, json={
+            "tools": [{"function": {"name": "update_work_plan"}}]})
+        with self.assertRaises(p.live.ProbeError):
+            transport.check_reply(missing, plan_batch(BROKEN_PLAN))
+        self.assertIsNone(self.t.pending_rejection)
+        for data in [plan_batch(BROKEN_PLAN, duplicate=True), plan_batch(BROKEN_PLAN, done=False),
+                     plan_batch([BROKEN_PLAN[0], ("run_plan", "{}")]),
+                     plan_batch([BROKEN_PLAN[0], ("select_tool_groups", "{")]),
+                     *(plan_batch([BROKEN_PLAN[0], ("select_tool_groups", json.dumps({"groups": groups}))])
+                       for groups in (["plan", "plan"], ["browser", "desktop"], ["unknown"]))]:
+            with self.assertRaises((p.live.ProbeError, ValueError)):
+                transport.check_reply(req, data)
+            self.assertIsNone(self.t.pending_rejection)
+        self.t.entered.append(self.root)
+        with self.assertRaises(json.JSONDecodeError):
+            transport.check_reply(req, plan_batch(BROKEN_PLAN))
+        self.t.entered.clear()
+        transport.check_reply(req, plan_batch(BROKEN_PLAN, reverse=True))
+        pending = self.t.pending_rejection
+        with self.assertRaises(p.live.ProbeError):
+            self.t.invoke("select_tool_groups", self.fail, groups=["plan"])
+        self.assertEqual(self.t.trace, [])
+        calls = [dict(id=c["id"], function=dict(name=c["name"], arguments="{}")) for c in pending.calls]
+        assistant = dict(role="assistant", tool_calls=calls)
+        feedback = [dict(tool=c["name"], raw_arguments=c["arguments"], ok=False, executed=False, error_type=k)
+                    for c, k in zip(pending.calls, ["batch_rejected", "invalid_json"], strict=True)]
+        first, second = [dict(role="tool", tool_call_id=c["id"], content=json.dumps(f))
+                         for c, f in zip(pending.calls, feedback, strict=True)]
+        for messages in [[], [assistant, second, first],
+                         [assistant, first, dict(second, tool_call_id="wrong")],
+                         *([assistant, dict(first, content=json.dumps(feedback[0] | change)), second]
+                           for change in [dict(executed=True), dict(error_type="invalid_json"), dict(raw_arguments="")])]:
+            with self.assertRaises(p.live.ProbeError):
+                transport.verify_rejection(messages)
+            self.assertIs(self.t.pending_rejection, pending)
+        self.assertFalse(list(self.root.glob("plan-repair-*.json")))
+        transport.verify_rejection([assistant, first, second])
+        self.assertIsNone(self.t.pending_rejection)
 
     def test_timed_wait_and_empty_variables(self):
         plan = dict(stock_plan(self.t.url), variables={})
@@ -196,6 +283,20 @@ class BlindTests(unittest.TestCase):
         with self.assertRaises(p.live.ProbeError):
             self.t.allowed("read_project_file_slice", {"path": "plans/report/other.json"})
 
+    def test_line_and_size_feedback(self):
+        plan = stock_plan(self.t.url)
+        def issues(data):
+            return p.plan_issues(data, self.t.url, self.case.inputs)
+        missing = dict(steps=plan["steps"])
+        self.assertEqual(issues(missing), ["主 plan.json 缺少顶层 automation_type，须为 browser"])
+        self.assertEqual(issues(dict(plan, automation_type="desktop")),
+                         ["主 plan.json 的 automation_type 必须为 browser"])
+        too_many = dict(plan, steps=plan["steps"] + [plan["steps"][2]] * 28)
+        self.assertEqual(issues(too_many), ["隔离实验要求 steps 为 1–32 步，实际 33 步"])
+        del too_many["automation_type"]
+        self.assertEqual(issues(too_many), issues(missing) + ["隔离实验要求 steps 为 1–32 步，实际 33 步"])
+        self.assertEqual(issues(dict(plan, steps=too_many["steps"][:-1])), [])
+
     def test_document_guards(self):
         for index, changes in [
             (0, dict(storage_state_path="elsewhere")),
@@ -246,7 +347,15 @@ class BlindTests(unittest.TestCase):
             yield "select_tool_groups", dict(groups=["plan", "execution"])
             yield "create_plan_package", dict(package_path=str(self.t.path.parent), name="report",
                                               automation_type="browser")
-            yield "write_plan_package_file", dict(target, relative_path="plan.json", json_value=stock_plan(url))
+            plan = stock_plan(url)
+            before = self.t.path.read_bytes()
+            yield "write_plan_package_file", dict(target, relative_path="plan.json", json_value={"steps": plan["steps"]})
+            rejected = json.loads(model.requests[-1]["messages"][-1]["content"])
+            self.assertIs(rejected["executed"], False)
+            self.assertIn("缺少顶层 automation_type", rejected["error"])
+            self.assertNotIn("步骤数量", rejected["error"])
+            self.assertEqual(self.t.path.read_bytes(), before)
+            yield "write_plan_package_file", dict(target, relative_path="plan.json", json_value=plan)
             yield "validate_plan", dict(plan_path='{"ref":"abcd1234"}')
             feedback = json.loads(model.requests[-1]["messages"][-1]["content"])
             self.assertFalse(feedback["executed"])

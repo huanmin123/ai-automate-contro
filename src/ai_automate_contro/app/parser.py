@@ -208,6 +208,23 @@ def _add_cplan_subcommands(subparsers: argparse._SubParsersAction) -> None:
     validate_parser = subparsers.add_parser("validate", help="校验 plan 包。")
     validate_parser.add_argument("--file", required=True, help="入口 plan.json 路径。")
 
+    browser = subparsers.add_parser("mcp-browser", help="在同一浏览器中执行已授权的操作，并保存验证过的流程。")
+    browser.add_argument("--url", required=True, help="可信页面地址。")
+    browser.add_argument("--path", required=True, help="用于本次会话的新包目录。")
+
+    library = subparsers.add_parser("mcp-library", help="搜索并运行显式绑定的可信 Plan。")
+    library.add_argument("--file", required=True, action="append", help="已审查的 plan.json，可重复提供。")
+
+    explore = subparsers.add_parser("mcp-explore", help="探索固定页面中的静态表格并生成可复用的浏览器 Plan。")
+    explore.add_argument("--url", required=True, help="已授权的 HTTP、HTTPS 或 file 页面。")
+    explore.add_argument("--path", required=True, help="本次探索使用的新目录。")
+
+    mcp_parser = subparsers.add_parser("mcp", help="为一个已审查的 plan 启动本地 MCP stdio 服务。")
+    mcp_parser.add_argument("--file", required=True, help="绑定的 plan.json 路径。")
+
+    agent_parser = subparsers.add_parser("agent-run", help="从 stdin 读取 JSON，非交互运行已审查的 plan 并返回单行 JSON。")
+    agent_parser.add_argument("--file", required=True, help="入口 plan.json 路径。")
+
     run_parser = subparsers.add_parser("run", help="运行 plan 包。")
     run_parser.add_argument("--file", required=True, help="入口 plan.json 路径。")
     run_parser.add_argument("--run-name", help="覆盖用于输出目录命名的运行名称。")

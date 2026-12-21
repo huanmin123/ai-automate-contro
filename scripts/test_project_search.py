@@ -1,4 +1,5 @@
 """Exercise the terminal search boundary with real ripgrep output."""
+import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -6,6 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from ai_automate_contro.ai.file_search import grep_project_text_tool
+from ai_automate_contro.ai.langgraph_tools import build_langchain_tools
 
 
 class ProjectSearch(unittest.TestCase):
@@ -15,6 +17,25 @@ class ProjectSearch(unittest.TestCase):
     def search(self, text, *, limit=1, context=2):
         (self.root / "file.txt").write_text(text, encoding="utf8")
         return grep_project_text_tool(self.root, pattern="hit", max_matches=limit, context_lines=context)
+
+    def test_search_wire_format(self):
+        seen = []
+        tools = {t.name: t for t in build_langchain_tools(
+            self.root, after_tool_call=lambda name, args, result: seen.append(result))}
+        expected = self.search("  中文\thit hit  \n", limit=1, context=0)
+        grep = tools["grep_project_text"]
+        content = grep.invoke(dict(pattern="hit", max_matches=1, context_lines=0))
+        self.assertEqual(seen, [expected])
+        self.assertEqual(content, json.dumps(expected, ensure_ascii=False, separators=(",", ":")))
+        for tool, args, ok in (
+            (grep, dict(pattern="hit", root_path="missing"), False),
+            (grep, dict(pattern="(", literal=False), False),
+            (tools["read_project_file_slice"], dict(path="file.txt"), True),
+        ):
+            with self.subTest(args=args):
+                content = tool.invoke(args)
+                self.assertIs(seen[-1]["ok"], ok)
+                self.assertEqual(content, json.dumps(seen[-1], ensure_ascii=False, indent=2))
 
     def test_exact_limit(self):
         r = self.search("before\nhit hit\nafter\nlast\nextra")

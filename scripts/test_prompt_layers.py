@@ -1,8 +1,12 @@
 """Check per-line instructions through checkpoints, preflight and model input."""
+import json
 import unittest
 
 import test_context_budget as budget
+import test_terminal_requests as support
 import test_work_plan_progress as progress
+from ai_automate_contro.ai.context_budget import ContextWindowExceeded
+from ai_automate_contro.ai.file_search import grep_project_text_tool
 from ai_automate_contro.ai.prompts.terminal import (
     BROWSER_INSTRUCTIONS, DESKTOP_INSTRUCTIONS, build_system_prompt,
 )
@@ -98,6 +102,18 @@ class PromptLayers(unittest.TestCase):
                     self.assertTrue(previews[-2] == sent, "selection preview differs")
                     self.assertTrue(previews[-1] == sent, "compression preview differs")
 
+    def test_main_plan_overwrite_guidance(self):
+        self.turn(("select_tool_groups", {"groups": ["plan"]}))
+        tool, = (t["function"] for t in self.sent[-1]["tools"]
+                 if t["function"]["name"] == "write_plan_package_file")
+        value = tool["parameters"]["properties"]["json_value"]["description"]
+        for description in (tool["description"], value):
+            self.assertIn("主 plan.json", description)
+            self.assertIn("完整对象", description)
+            self.assertIn("automation_type", description)
+            self.assertIn("不能只传 steps", description)
+        self.assertIn("仅支持 overwrite", value)
+
     def test_handbook_tool_arguments(self):
         self.turn()
         request = self.sent[-1]
@@ -117,18 +133,48 @@ class PromptLayers(unittest.TestCase):
         self.assertEqual([row["line"] for row in literal["matches"]], [1])
         self.assertEqual([row["line"] for row in regex["matches"]], [1, 2, 3])
 
+    def test_specific_run_evidence(self):
+        self.turn(("select_tool_groups", {"groups": ["evidence"]}))
+        request = self.sent[-1]
+        functions = {t["function"]["name"]: t["function"] for t in request["tools"]}
+        for name in ("read_run_events", "read_run_log"):
+            tool = functions[name]
+            self.assertNotIn("output_dir", tool["parameters"]["required"])
+            for hint in (tool["description"], tool["parameters"]["properties"]["output_dir"]["description"]):
+                self.assertIn("result.output_dir", hint)
+                self.assertIn("目录修改时间", hint)
+            self.assertIn("result.plan_path", tool["description"])
+            self.assertIn("has_earlier=false", tool["description"])
+        system = request["messages"][0]["content"]
+        for field in ("read_run_events", "value extracted", "fields.output_as", "fields.value"):
+            self.assertIn(field, system)
+
     def test_artifact_guidance_after_group_selection(self):
         self.turn(("select_tool_groups", {"groups": ["execution", "evidence"]}))
         request = self.sent[-1]
         core = request["messages"][0]["content"]
         self.assertIn("产物核对用 evidence", core)
         self.assertIn("旧文件", core)
+        preview, _ = self.agent.summary_middleware.request_inputs(self.agent._context_state())
+        for prompt in (core, preview.content):
+            self.assertIn("包内生成 output/text/note.txt，读回用回执中的 text/note.txt", prompt)
+            self.assertIn("首段已是对应分区名时只计一次", prompt)
+            self.assertNotIn("读取 run report/state/artifacts", prompt)
+            self.assertIn("按验收条件核对本次运行证据和必要产物", prompt)
+            self.assertIn("用户要求或证据有缺口时再查报告或状态", prompt)
+            self.assertIn("validate_plan -> review_plan_quality -> 修复直到通过 -> run_plan", prompt)
         docs = {t["function"]["name"]: t["function"]["description"] for t in request["tools"]}
         self.assertIn("result.plan_path", docs["run_plan"])
         self.assertIn("relative_path", docs["read_output_artifact"])
         self.assertIn("路径已知直接", docs["list_output_artifacts"])
         self.assertIn("无变化迹象", docs["read_latest_run_report"])
-        self.assertIn("无需额外查报告", docs["read_output_artifact"])
+        artifact = docs["read_output_artifact"]
+        self.assertIn("无需额外查报告", artifact)
+        self.assertIn("严格按 UTF-8 解码，解码范围内非法字节报错", artifact)
+        self.assertIn("截断片段不能当作全文", artifact)
+        self.assertIn("content_complete=true 时 content 是文件原文", artifact)
+        self.assertIn("交付原文时保留所有字符", artifact)
+        self.assertIn("核对实际路径、截断标志和本次写出证据", artifact)
 
     def test_browser_session_guidance(self):
         self.turn(("select_tool_groups", {"groups": ["plan", "execution"]}))
@@ -136,12 +182,16 @@ class PromptLayers(unittest.TestCase):
         self.assertIn('["browser","plan","execution"]', core)
         self.assertNotIn("open_browser.name", core)
         self.assertNotIn("常用浏览器字段", core)
+        self.assertNotIn("原生禁用状态", core)
         self.assertIn("仅在结果已核实且没有未决事项时", core)
         self.turn(choose("browser"))
         browser = self.sent[-1]["messages"][0]["content"]
         self.assertIn("open_browser.name", browser)
         self.assertIn('"browser":"orders"', browser)
         self.assertIn("常用浏览器字段", browser)
+        self.assertIn("原生禁用状态", browser)
+        self.assertIn("缺少标记也不保证可用", browser)
+        self.assertIn("path 优先填分区内的相对文件名", browser)
         self.assertIn("output.as", browser)
 
     def test_switch_reopen_and_compress(self):
@@ -183,6 +233,41 @@ class PromptLayers(unittest.TestCase):
             self.assertIn(phrase, core)
         for groups in ([], ["debug"], ["schedule"], ["execution", "evidence"]):
             self.assertEqual(context_system_message(core, {"active_tool_groups": groups}).content, core)
+
+
+class WideSearch(unittest.TestCase):
+    setUp = support.TerminalRequests.setUp
+    send = support.TerminalRequests.send
+    terminal = support.TerminalRequests.terminal
+
+    def prepare_search(self, line):
+        path = self.root / "plans/config.json"
+        config = json.loads(path.read_bytes())
+        config["ai_services"]["default"].update(context_window_tokens=128000, max_output_tokens=4096)
+        path.write_text(json.dumps(config), encoding="utf8")
+        (self.root / "wide.txt").write_bytes(((line + "\n") * 100).encode())
+        self.args = dict(pattern=".", root_path="wide.txt", literal=False, max_matches=100)
+        self.replies = [("grep_project_text", self.args), "done"]
+        return self.terminal()
+
+    def test_full_search_in_next_request(self):
+        line = "   中😀\t" + "甲" * 33 + "   "
+        self.prepare_search(line).ask_once("只读检索")
+        self.assertEqual(len(self.sent), 2)
+        message = self.sent[-1]["messages"][-1]
+        self.assertEqual(message["role"], "tool")
+        expected = grep_project_text_tool(self.root, **self.args)
+        self.assertEqual(len(expected["matches"]), 100)
+        for row in expected["matches"]:
+            self.assertEqual(row["text"], line)
+            self.assertEqual(len(row["submatches"]), len(line))
+        self.assertTrue(message["content"] == json.dumps(expected, ensure_ascii=False, separators=(",", ":")))
+
+    def test_oversized_search_still_refused(self):
+        agent = self.prepare_search("甲" * 160)
+        with self.assertRaises(ContextWindowExceeded):
+            agent.ask_once("只读检索")
+        self.assertEqual(len(self.sent), 1)
 
 
 if __name__ == "__main__":

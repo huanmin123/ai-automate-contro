@@ -30,6 +30,32 @@ class Receipts(unittest.TestCase):
         return tools.run_plan_tool(self.root, self.entry, _run_event_handler=lambda event: None,
                                    _manual_confirmation_handler=lambda prompt: False)
 
+    def test_partition_paths_and_direct_read(self):
+        paths = ["note.txt", "daily/note.txt", "text/daily/log.txt", "json/note.txt"]
+        result = self.execute(*(dict(self.write, path=name, value=name) for name in paths))
+        self.assertTrue(result["ok"], result)
+        expected = ["text/note.txt", "text/daily/note.txt", "text/daily/log.txt", "text/json/note.txt"]
+        receipts = result["write_receipts"]["items"]
+        self.assertEqual(receipts, [item(path) for path in expected])
+        for receipt, value in zip(receipts, paths, strict=True):
+            path = receipt["relative_path"]
+            actual = self.entry.parent / "output" / path
+            self.assertEqual(actual.read_text(encoding="utf8"), value)
+            artifact = tools.read_output_artifact_tool(self.entry, path)
+            self.assertEqual(Path(artifact["path"]), actual)
+            self.assertNotIn("path_resolution", artifact)
+            self.assertTrue(artifact["content_complete"])
+            self.assertEqual(artifact["content"], value)
+
+    def test_rejected_partition_paths(self):
+        for path in ("output/text/a.txt", "../json/a.txt", "text/../a.txt"):
+            with self.subTest(path=path):
+                result = self.execute(dict(self.write, path=path))
+                self.assertFalse(result["ok"])
+                self.assertIn("output", result["error"])
+                self.assertEqual(result["write_receipts"]["items"], [])
+                self.assertFalse(list(self.entry.parent.rglob("a.txt")))
+
     def test_samples(self):
         for name, expected in [
             ("file-io", [item("text/message.txt"), item("text/message.txt", True), item("json/message.json")]),

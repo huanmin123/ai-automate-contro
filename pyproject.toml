@@ -27,6 +27,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+mcp = ["mcp>=1.30,<2"]
 desktop = [
   "pyautogui>=0.9.54,<1.0.0",
   "pyperclip>=1.9.0,<2.0.0; sys_platform != 'win32'",

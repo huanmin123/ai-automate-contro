@@ -11,7 +11,7 @@ from uuid import uuid4
 from ai_automate_contro.ai.run_recovery import RunBlocked
 from ai_automate_contro.ai.run_turn import RECOVERY, current_turn
 from ai_automate_contro.app.runtime_config import plan_roots_for_project
-from ai_automate_contro.engine.actions.files import observe_writes
+from ai_automate_contro.engine.actions.files import observe_writes, record_write_receipt
 from ai_automate_contro.engine.executor import execute_plan
 from ai_automate_contro.plans.loader import detect_document_type, load_plan
 from ai_automate_contro.plans.packages import (
@@ -297,19 +297,11 @@ def run_plan_tool(
     entry = resolve_plan_path(plan_path)
     run_id = uuid4().hex
     allocated: Path | None = None
-    items: list[dict[str, Any]] = []
-    receipts = {"items": items, "truncated": False}
+    receipts = {"items": [], "truncated": False}
 
     def record_write(run_dir: Path, path: Path, category: str, append: bool, match: bool | None) -> None:
-        if allocated is None or run_dir != allocated or not path.is_relative_to(allocated.parent):
-            return
-        if len(items) >= 20:
-            receipts["truncated"] = True
-            return
-        item = {"type": category, "relative_path": path.relative_to(allocated.parent).as_posix(), "append": append}
-        if match is not None:
-            item["matches_previous_text_extract"] = match
-        items.append(item)
+        if allocated is not None and run_dir == allocated:
+            record_write_receipt(receipts, run_dir.parent, path, category, append, match)
 
     def remember_directory(directory: Path, _logger: Any) -> None:
         nonlocal allocated

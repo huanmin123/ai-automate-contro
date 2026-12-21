@@ -17,6 +17,37 @@ from ai_automate_contro.ai.run_turn import StreamEnd
 
 
 class ResponseFrames(unittest.TestCase):
+    def test_attempt_checks_are_local_even_without_stream_observer(self):
+        barrier = Barrier(2, timeout=5)
+        sent = []
+
+        def respond(request):
+            user = json.loads(request.content)["user"]
+            sent.append(user)
+            return httpx.Response(200, json={"id": user, "choices": []})
+
+        client = OpenAI(api_key="offline", base_url="http://offline.invalid/v1",
+                        http_client=httpx.Client(transport=httpx.MockTransport(respond)))
+        self.addCleanup(client.close)
+
+        def run(user):
+            def check():
+                barrier.wait()
+                if user == "cancelled":
+                    raise RuntimeError("cancelled before send")
+
+            with observe_response(client, None, before_attempt=check):
+                client.chat.completions.create(model="test", messages=[], user=user)
+            return user
+
+        with ThreadPoolExecutor(2) as pool:
+            cancelled = pool.submit(run, "cancelled")
+            active = pool.submit(run, "active")
+            with self.assertRaisesRegex(RuntimeError, "cancelled before send"):
+                cancelled.result()
+            self.assertEqual(active.result(), "active")
+        self.assertEqual(sent, ["active"])
+
     def test_shared_sdk_instance(self):
         barrier = Barrier(2, timeout=5)
 

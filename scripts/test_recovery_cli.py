@@ -1,7 +1,8 @@
 """Offline recovery CLI against a temporary project journal."""
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+import sqlite3
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -56,6 +57,43 @@ class RecoveryCliTests(unittest.TestCase):
         error = self.invoke("show", "missing", ok=False)
         self.assertEqual(error["error_type"], "OperationalError")
         self.assertFalse(self.root.exists())
+
+    def test_list_does_not_initialize_project(self):
+        self.root = self.root / "uninitialized"
+        self.invoke("list", ok=False)
+        self.assertFalse(self.root.exists())
+        folder = self.root / ".keygen"
+        (folder / "run-leases").mkdir(parents=True)
+        self.invoke("list", ok=False)
+        self.assertEqual(list(folder.iterdir()), [folder / "run-leases"])
+
+    def test_list_invalid_database(self):
+        base = self.root
+        for kind in ("bad", "missing_id"):
+            with self.subTest(kind=kind):
+                self.root = base / kind
+                path = self.root / ".keygen/ai-runs.sqlite"
+                path.parent.mkdir(parents=True)
+                if kind == "bad":
+                    path.write_bytes(b"invalid database")
+                else:
+                    with closing(sqlite3.connect(path)) as db:
+                        db.execute("CREATE TABLE runs(status TEXT, decision TEXT)")
+                before = path.read_bytes()
+                self.invoke("list", ok=False)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_list_existing_journal_without_leases(self):
+        expected = self.journal.pending()
+        self.root = self.root / "inspection"
+        path = self.root / ".keygen/ai-runs.sqlite"
+        path.parent.mkdir(parents=True)
+        before = self.journal.path.read_bytes()
+        path.write_bytes(before)
+        self.assertEqual(self.invoke("list")["runs"], expected)
+        self.assertEqual(list(path.parent.iterdir()), [path])
+        self.assertEqual(path.read_bytes(), before)
 
     def reserve(self, name="demo", run_id="r2"):
         source = self.root / name / "plan.json"

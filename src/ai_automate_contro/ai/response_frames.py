@@ -10,9 +10,10 @@ _active = ContextVar("response_frames", default=None)
 
 
 class _Frames:
-    def __init__(self, client, stream):
+    def __init__(self, client, stream, before_attempt):
         self.client = client
         self.stream = stream
+        self.before_attempt = before_attempt
         self.attempt = None
         self.error = ""
 
@@ -30,13 +31,15 @@ def _install(client):
         def prepare_request(*args, **kwargs):
             frames = _active.get()
             if frames is not None and frames.client is client:
+                if frames.before_attempt is not None:
+                    frames.before_attempt()
                 frames.attempt = object()
             return prepare(*args, **kwargs)
 
         @wraps(process)
         def process_response_data(*args, **kwargs):
             frames = _active.get()
-            if frames is not None and frames.client is client:
+            if frames is not None and frames.client is client and frames.stream is not None:
                 try:
                     frames.observe(kwargs["data"])
                 except Exception as error:
@@ -52,10 +55,11 @@ def _install(client):
 
 
 @contextmanager
-def observe_response(client, stream):
-    if stream is not None:
+def observe_response(client, stream, *, before_attempt=None):
+    frames = None
+    if stream is not None or before_attempt is not None:
         _install(client)
-    frames = _Frames(client, stream) if stream is not None else None
+        frames = _Frames(client, stream, before_attempt)
     token = _active.set(frames)
     try:
         yield

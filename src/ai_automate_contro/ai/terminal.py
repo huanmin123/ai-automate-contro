@@ -171,7 +171,7 @@ class AITerminal(
             project_root=self.project_root,
             thread_id_provider=lambda: self.thread_id,
         )
-        self.summary_middleware.before_summary = self._check_request_active
+        self.summary_middleware.summary_request = self._model_request
 
         system_prompt = build_system_prompt()
 
@@ -231,8 +231,7 @@ class AITerminal(
                 stream = AcceptanceStream() if acceptance is not None else (
                     StreamEnd(recovery_required=turn is not None and turn.started)
                 )
-                with observe_response(self.model.root_client, stream):
-                    self._check_request_active()
+                with self._model_request(stream):
                     response = handler(request)
                 if acceptance is not None:
                     response = acceptance.guard_response(response, stream)
@@ -407,6 +406,13 @@ class AITerminal(
     def _execution_cancelled(self):
         turn = current_turn.get()
         return self._verification_cancelled() or (turn is not None and turn.cancelled())
+
+    @contextmanager
+    def _model_request(self, stream=None):
+        # The SDK can retry inside a single model invocation after a backoff.
+        with observe_response(self.model.root_client, stream, before_attempt=self._check_request_active):
+            self._check_request_active()
+            yield
 
     def _check_request_active(self):
         if self._execution_cancelled():
@@ -983,7 +989,7 @@ class AITerminal(
             "pending_approval": bool(interrupts),
             "approval_requests": interrupt_action_requests(interrupts),
             **({"acceptance": summary} if summary is not None else {}),
-            "assistant_message": self._last_assistant_message(messages),
+            "assistant_message": "" if interrupts else self._last_assistant_message(messages),
             "messages": len(messages),
             "checkpoint_path": str(self.checkpoint_path),
             "context_state": self._context_state(),

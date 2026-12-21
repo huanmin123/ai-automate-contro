@@ -259,6 +259,7 @@ PAGE_INSPECTION_SCRIPT = r"""
       aria_label: attr(el, 'aria-label'),
       placeholder: attr(el, 'placeholder'),
       label: labelFor(el),
+      ...(el.matches(":disabled") ? { disabled: true } : {}),
       visible: isVisible(el),
       ...extra,
     };

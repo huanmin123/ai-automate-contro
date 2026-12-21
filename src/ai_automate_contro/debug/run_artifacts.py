@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import json
 from pathlib import Path
 from typing import Any
@@ -153,7 +154,23 @@ def read_output_artifact_tool(
     if artifact_path.suffix.lower() not in TEXT_ARTIFACT_SUFFIXES:
         return payload
     resolved_max_bytes = max(0, min(int(max_bytes), MAX_TEXT_ARTIFACT_BYTES))
-    content, truncated = read_text_preview(artifact_path, max_bytes=resolved_max_bytes)
+    with artifact_path.open("rb") as stream:
+        data = stream.read(resolved_max_bytes + 1)
+    truncated = len(data) > resolved_max_bytes
+    # A preview can end inside a UTF-8 character. Only EOF requires a complete sequence.
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    prefix = data[:resolved_max_bytes]
+    content = decoder.decode(prefix, final=not truncated)
+    if "\ufffd" in content:
+        literal = "\ufffd".encode("utf-8")
+        offset = prefix.index(literal)
+        payload["encoding_evidence"] = {
+            "literal_codepoint": "U+FFFD",
+            "source_bytes_hex": prefix[offset:offset + len(literal)].hex(),
+            "first_byte_offset": offset,
+            "occurrences": content.count("\ufffd"),
+            "note": "可见文本中的 U+FFFD 均来自文件原始字节，严格解码未插入替换字符。",
+        }
     lines = content.splitlines()
     payload["truncated"] = truncated
     payload["requested_max_bytes"] = max_bytes

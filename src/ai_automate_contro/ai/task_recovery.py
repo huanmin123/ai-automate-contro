@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-import json
 from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
 from ai_automate_contro.ai.plan_quality import compute_plan_signature
-from ai_automate_contro.ai.run_turn import unique_fields
+from ai_automate_contro.ai.run_evidence import read_evidence_json
 from ai_automate_contro.ai.session_store import current_ai_terminal_session
 from ai_automate_contro.ai.terminal_context import merge_terminal_context
 
@@ -51,7 +50,7 @@ def execution_hint(entry: Path, record: sqlite3.Row) -> str:
         path = directory / filename
         if path.resolve(strict=True) != path:
             raise ValueError(f"历史运行证据位置不符 {path}")
-        data = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+        data = read_evidence_json(path)
         if (not isinstance(data, dict) or data.get("status") != "passed"
                 or data.get("plan_path") != str(entry) or data.get("output_dir") != str(directory)
                 or not isinstance(data.get("run_name"), str) or not data["run_name"].strip()):

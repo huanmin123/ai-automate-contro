@@ -1,6 +1,7 @@
 """Run predeclared loopback tasks through the real terminal in an isolated process."""
 from argparse import ArgumentParser
 from contextlib import contextmanager
+from dataclasses import dataclass
 from getpass import getpass
 import json
 import logging
@@ -65,8 +66,12 @@ def plan_issues(plan, url, inputs):
     issues = sorted(set(plan) - {"name", "description", "automation_type", "steps", "variables"})
     if plan.get("variables", {}) != {}:
         issues.append("非空 variables")
-    if plan.get("automation_type") != "browser" or not 1 <= len(plan["steps"]) <= 32:
-        issues.append("执行线或步骤数量")
+    if "automation_type" not in plan:
+        issues.append("主 plan.json 缺少顶层 automation_type，须为 browser")
+    elif plan["automation_type"] != "browser":
+        issues.append("主 plan.json 的 automation_type 必须为 browser")
+    if not 1 <= len(plan["steps"]) <= 32:
+        issues.append(f"隔离实验要求 steps 为 1–32 步，实际 {len(plan['steps'])} 步")
     variables, waits, actions = set(), 0, []
     for index, step in enumerate(plan["steps"], 1):
         prefix = f"第{index}步 "
@@ -121,6 +126,29 @@ def plan_issues(plan, url, inputs):
     return issues
 
 
+@dataclass(frozen=True)
+class PlanBatchRejection:
+    calls: list[dict]
+
+    def verify(self, messages):
+        require(len(messages) >= 3, "missing plan repair messages")
+        assistant, *results = messages[-3:]
+        temporary = assistant.get("tool_calls", [])
+        require(assistant["role"] == "assistant" and len(temporary) == 2, "missing plan repair calls")
+        for original, call, result in zip(self.calls, temporary, results, strict=True):
+            name = original["name"]
+            require(call["id"] == original["id"] == result["tool_call_id"]
+                    and call["function"]["name"] == name and result["role"] == "tool"
+                    and json.loads(call["function"]["arguments"], object_pairs_hook=loop.ae._unique) == {},
+                    "wrong plan repair pair")
+            feedback = json.loads(result["content"], object_pairs_hook=loop.ae._unique)
+            kind = "invalid_json" if name == "update_work_plan" else "batch_rejected"
+            require(feedback.get("tool") == name and feedback.get("error_type") == kind
+                    and feedback.get("raw_arguments") == original["arguments"]
+                    and feedback.get("ok") is False and feedback.get("executed") is False,
+                    "wrong plan repair feedback")
+
+
 class BlindTransport(base.Transport):
     browser_recorded = False
     grep_recorded = False
@@ -159,6 +187,12 @@ class BlindTransport(base.Transport):
              dict(id=identifier, name=name, args=args))
 
     def verify_rejection(self, messages):
+        if isinstance(self.trial.pending_rejection, PlanBatchRejection):
+            batch = self.trial.pending_rejection
+            batch.verify(messages)
+            save(self.trial.root, f"plan-repair-{self.responses:02}", dict(calls=batch.calls, pair=messages[-3:]))
+            self.trial.pending_rejection = None
+            return
         identifier, name, args = self.trial.pending_rejection
         assistant, result = messages[-2:]
         calls = assistant.get("tool_calls", [])
@@ -226,14 +260,30 @@ class BlindTransport(base.Transport):
         require(sorted(ids) == list(range(len(names))) and all(i.strip() for i in ids.values())
                 and len(set(ids.values())) == len(ids), "invalid handbook batch ids")
         require(finish == "tool_calls", "incomplete batch")
+        repair = False
         for index, name in enumerate(names):
             require(name in offered, "unoffered batch tool")
-            args = json.loads("".join(chunks[index]), object_pairs_hook=loop.ae._unique)
+            try:
+                args = json.loads("".join(chunks[index]), object_pairs_hook=loop.ae._unique)
+            except json.JSONDecodeError:
+                if (not isinstance(self.trial, Trial) or self.trial.entered or name != "update_work_plan"
+                        or sorted(names) != ["select_tool_groups", "update_work_plan"]):
+                    raise
+                repair = True
+                continue
             # Check every boundary even if an earlier call needs argument repair.
             if isinstance(args.get("plan_path"), dict):
                 # Production rejects all batched references. Never expand them here.
                 args = {k: v for k, v in args.items() if k != "plan_path"}
             self.trial.allowed(name, args)
+        if repair:
+            calls = [dict(id=ids[i], name=name, arguments="".join(chunks[i])) for i, name in enumerate(names)]
+            select = calls[names.index("select_tool_groups")]
+            args = json.loads(select["arguments"], object_pairs_hook=loop.ae._unique)
+            require(not argument_errors([dict(select, args=args)]) and not self.trial.allowed(select["name"], args),
+                    "invalid group selection in plan repair")
+            base.registry.model_tool_names(args["groups"])
+            self.trial.pending_rejection = PlanBatchRejection(calls)
         self.trial.expected_reference = None
 
 

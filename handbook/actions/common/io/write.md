@@ -14,7 +14,9 @@ AI 终端的 `run_plan` 会在 `write_receipts.items` 列出本次前 20 次写�
 
 - `action`: 固定写成 `write`
 - `type`: 写入类型，支持 `json`、`text`、`csv`、`excel`、`variables`
-- `path`: 相对于对应输出分区的路径
+- `path`: 建议填写类型分区内的相对文件名，可带子目录。
+
+例如 `type=text` 写 `daily/note.txt`，文件位于包内 `output/text/daily/note.txt`，读回时将回执的 `text/daily/note.txt` 直接传给 `read_output_artifact`。首段已是对应分区名时只计一次，所以写 `text/daily/note.txt` 也得到同一文件。其他目录名按子目录处理，例如文本写 `json/note.txt` 会生成 `output/text/json/note.txt`。
 
 ## 类型说明
 
@@ -212,7 +214,7 @@ AI 终端的 `run_plan` 会在 `write_receipts.items` 列出本次前 20 次写�
 
 ## 输出路径约束
 
-- `path` 是相对于组件输出分区的路径，不要以 `output/` 开头。
+- `path` 不能以 `output/` 开头，解析后必须留在对应类型分区内。
 - 不能写入绝对路径。
 - 不能写入 `resources/`、`docs/`、`sub-plans/`。
 - 运行产物必须留在当前 plan 包的 `output/` 下。

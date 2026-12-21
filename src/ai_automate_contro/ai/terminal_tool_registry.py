@@ -173,7 +173,7 @@ AI_TERMINAL_TOOL_SPECS: dict[str, ToolSpec] = {
         "plan",
         write_plan_package_file_tool,
         WritePlanPackageFileArgs,
-        "写受控 plan 文件：plan.json、config.json、docs/**、resources/**、sub-plans/*-plan.json。拒绝 output/、profiles/ 等非 plan 包结构路径；内容保留原文，不因账号、密码、token 或 api_key 等明文字段拒绝；字段按当前 handbook；写后先 validate_plan，再 review_plan_quality。",
+        "写受控 plan 文件：plan.json、config.json、docs/**、resources/**、sub-plans/*-plan.json。拒绝 output/、profiles/ 等非 plan 包结构路径；内容保留原文，不因账号、密码、token 或 api_key 等明文字段拒绝；字段按当前 handbook。overwrite 替换整个文件。覆盖主 plan.json 须提交含顶层 automation_type（browser 或 desktop）和 steps 的完整对象，不能只传 steps。写后先 validate_plan，再 review_plan_quality。",
         requires_project_root=True,
     ),
     "find_debug_workspace": ToolSpec(
@@ -290,7 +290,7 @@ AI_TERMINAL_TOOL_SPECS: dict[str, ToolSpec] = {
         "evidence",
         terminal_tools.read_output_artifact_tool,
         ReadOutputArtifactArgs,
-        "读取包内产物片段。plan_path 用运行返回的 result.plan_path，relative_path 相对 output/。未知路径先 list_output_artifacts。核对实际路径、截断标志和本次写出证据。交付原文时，若已核实本次写出和完整内容且无其他待核事项，无需额外查报告或目录。",
+        "读取包内产物片段。plan_path 用运行返回的 result.plan_path，relative_path 相对 output/。未知路径先 list_output_artifacts。核对实际路径、截断标志和本次写出证据。文本严格按 UTF-8 解码，解码范围内非法字节报错。截断片段不能当作全文。content_complete=true 时 content 是文件原文，交付原文时保留所有字符。若交付原文且已核实本次写出和完整内容且无其他待核事项，无需额外查报告或目录。",
     ),
     "read_plan_package": ToolSpec(
         "plan",
@@ -330,13 +330,13 @@ AI_TERMINAL_TOOL_SPECS: dict[str, ToolSpec] = {
         "evidence",
         terminal_tools.read_run_events_tool,
         ReadRunEventsArgs,
-        "读取本次 events.jsonl 尾部。has_earlier=false 表示已到文件首，文件未变无需再读。未见记录不能证明动作未发生，区分操作顺序与根因。",
+        "读取 events.jsonl 尾部。核对指定运行时传 result.plan_path 和 result.output_dir，确认返回路径。省略目录时按候选目录修改时间查找，未必是目标运行。has_earlier=false 表示已到文件首，文件未变无需再读。未见记录不能证明动作未发生，区分操作顺序与根因。",
     ),
     "read_run_log": ToolSpec(
         "evidence",
         terminal_tools.read_run_log_tool,
         ReadRunLogArgs,
-        "读取本次 run.log 尾部。has_earlier=false 表示已到文件首，文件未变无需再读。日志缺少记录不能证明动作未发生。",
+        "读取 run.log 尾部。核对指定运行时传 result.plan_path 和 result.output_dir，确认返回路径。省略目录时按候选目录修改时间查找，未必是目标运行。has_earlier=false 表示已到文件首，文件未变无需再读。日志缺少记录不能证明动作未发生。",
     ),
     "remove_schedule": ToolSpec(
         "schedule",

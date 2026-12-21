@@ -200,6 +200,30 @@ class AcceptanceBrowser(unittest.TestCase):
         config.write_text('{"post_run_inspection":{"enabled":true}}', encoding="utf8")
         self.check_run("blocked")
 
+    def test_inspection_without_callback(self):
+        self.prepare()
+        self.plan_path.with_name("config.json").write_text(
+            '{"post_run_inspection":{"enabled":true}}', encoding="utf8")
+        events = []
+        result = execute_plan(self.plan, self.root, plan_path=self.plan_path,
+                              run_event_handler=events.append, log_echo=False)
+        self.assertEqual(result.status, "passed")
+        self.assertIn("post-run inspection wait requested but no confirmation handler is available",
+                      [event["message"] for event in events])
+
+    def test_explicit_close_skips_inspection_but_observer_sees_empty_sessions(self):
+        self.plan["steps"].append(dict(action="close_browser", browser="test"))
+        self.prepare()
+        self.plan_path.with_name("config.json").write_text(
+            '{"post_run_inspection":{"enabled":true}}', encoding="utf8")
+        observed = []
+        result = execute_plan(self.plan, self.root, plan_path=self.plan_path,
+                              inspection_confirmation_handler=self.fail,
+                              browser_observation_handler=lambda state: observed.append(list(state.sessions)),
+                              log_echo=False)
+        self.assertEqual(result.status, "passed")
+        self.assertEqual(observed, [[]])
+
     def test_page_is_observed_before_cleanup(self):
         self.prepare()
         observed = []

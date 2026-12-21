@@ -176,7 +176,7 @@ class WritePlanPackageFileArgs(ToolArgsModel):
     content: str | None = Field(default=None, description="文本内容。")
     json_value: Any = Field(
         default=None,
-        description="JSON 内容，可替代 content；浏览器字段按当前 handbook，如 wait.type=time、aria_snapshot.mode=default/ai。",
+        description="JSON 内容，可替代 content，仅支持 overwrite。主 plan.json 需完整对象，含顶层 automation_type（browser 或 desktop）和 steps，不能只传 steps。浏览器字段按当前 handbook，如 wait.type=time、aria_snapshot.mode=default/ai。",
     )
     mode: str = Field(default="overwrite", description="写入模式：overwrite 或 append。")
 
@@ -250,13 +250,13 @@ class AnalyzeLatestRunFailureArgs(ToolArgsModel):
 
 class ReadRunLogArgs(ToolArgsModel):
     plan_path: str = Field(..., description="plan.json 路径或 plan 包目录。")
-    output_dir: str | None = Field(default=None, description="可选指定运行输出目录。")
+    output_dir: str | None = Field(default=None, description="核对指定运行时传 result.output_dir。省略时按候选目录修改时间查找，未必是目标运行。")
     lines: int = Field(default=80, description="读取行数。")
 
 
 class ReadRunEventsArgs(ToolArgsModel):
     plan_path: str = Field(..., description="plan.json 路径或 plan 包目录。")
-    output_dir: str | None = Field(default=None, description="可选指定运行输出目录。")
+    output_dir: str | None = Field(default=None, description="核对指定运行时传 result.output_dir。省略时按候选目录修改时间查找，未必是目标运行。")
     lines: int = Field(default=40, description="读取事件数。")
 
 

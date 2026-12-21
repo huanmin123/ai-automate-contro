@@ -11,7 +11,6 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from ai_automate_contro.ai.acceptance import AcceptanceStream, BrowserAcceptance, _unique, browser_entry
 from ai_automate_contro.ai.plan_quality import compute_plan_signature
-from ai_automate_contro.ai.response_frames import observe_response
 from ai_automate_contro.ai.run_turn import current_turn, protected_turn
 from ai_automate_contro.ai.terminal_events import AITerminalEvent
 from ai_automate_contro.ai.terminal_message_utils import extract_interrupts
@@ -55,8 +54,7 @@ def propose(terminal, arg):
     user = HumanMessage(content=json.dumps(dict(task=task, steps=steps), ensure_ascii=False))
     terminal.context_budget.estimate(system, [], [user]).check()
     stream = AcceptanceStream()
-    with observe_response(terminal.model.root_client, stream):
-        terminal._check_request_active()
+    with terminal._model_request(stream):
         response = terminal.model.invoke([system, user])
     stream.verify([])
     if response.tool_calls or response.invalid_tool_calls:

@@ -159,6 +159,8 @@ def _make_tool_function(
                 after_tool_call(tool_name, kwargs, result)
             except Exception:
                 pass
+        if tool_name == "grep_project_text" and result.get("ok") is True:
+            return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
         return json.dumps(result, ensure_ascii=False, indent=2)
 
     _tool.__name__ = tool_name

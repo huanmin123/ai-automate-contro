@@ -29,15 +29,10 @@ MAX_CLIENT_DIFF_CHARS = 12000
 
 class AITerminalStateMixin:
     def _last_assistant_message(self, messages: list[BaseMessage]) -> str:
-        for message in reversed(messages):
-            if not isinstance(message, AIMessage):
-                continue
-            if message.tool_calls:
-                continue
-            content = message_content_to_text(message.content).strip()
-            if content:
-                return content
-        return ""
+        message = messages[-1] if messages else None
+        if not isinstance(message, AIMessage) or message.tool_calls or message.invalid_tool_calls:
+            return ""
+        return message_content_to_text(message.content)
 
     def _latest_user_approved(self) -> bool:
         return self._approval_resume_active

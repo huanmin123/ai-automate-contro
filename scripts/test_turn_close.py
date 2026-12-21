@@ -118,6 +118,71 @@ class TurnClose(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.terminal.trace, ["ordinary", "cancel", "finished", "closed"])
         self.assertEqual([item async for item in self.backend.stream("late")], [])
 
+    async def blocked_snapshot(self, owner):
+        started = asyncio.Event()
+        release = Event()
+        self.addCleanup(release.set)
+        loop = asyncio.get_running_loop()
+
+        def read():
+            loop.call_soon_threadsafe(started.set)
+            if not release.wait(5):
+                raise TimeoutError("snapshot barrier")
+            owner.trace.append("read")
+            return {"thread_id": "original"}
+
+        with patch.object(owner, "client_status_snapshot", side_effect=read):
+            task = asyncio.create_task(self.backend.status_snapshot())
+            await asyncio.wait_for(started.wait(), 2)
+        return task, release
+
+    async def test_close_waits_for_cancelled_snapshot_reader(self):
+        task, release = await self.blocked_snapshot(self.terminal)
+        try:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            with patch.object(self.terminal, "client_status_snapshot", side_effect=ValueError("bad state")):
+                with self.assertRaisesRegex(ValueError, "bad state"):
+                    await self.backend.status_snapshot()
+            close = asyncio.create_task(self.backend.close())
+            while self.backend._closing_task is None:
+                await asyncio.sleep(0)
+            with patch.object(self.terminal, "client_status_snapshot", side_effect=AssertionError("late read")):
+                self.assertEqual((await self.backend.status_snapshot())["thread_id"], "default")
+            await asyncio.sleep(0)
+            self.assertFalse(close.done())
+            self.assertEqual(self.terminal.trace, [])
+        finally:
+            release.set()
+        await asyncio.wait_for(close, 2)
+        await self.backend.close()
+        self.assertEqual(self.terminal.trace, ["read", "closed"])
+
+    async def test_retired_snapshot_does_not_hold_new_terminal(self):
+        old = await self.start("old")
+        worker = self.backend._active_worker
+        task, release = await self.blocked_snapshot(self.terminal)
+        try:
+            await self.backend.interrupt()
+            self.terminal.release.set()
+            await worker
+            await old.aclose()
+            replacement = WaitingTerminal()
+            self.addCleanup(replacement.release.set)
+            with patch.object(terminal, "AITerminal", return_value=replacement):
+                new = await self.start("new")
+            self.assertEqual(await self.backend.status_snapshot(), {})
+            replacement.release.set()
+            await self.backend.close()
+            await new.aclose()
+            self.assertEqual(replacement.trace[-1], "closed")
+            self.assertNotIn("closed", self.terminal.trace)
+        finally:
+            release.set()
+        self.assertEqual(await task, {"thread_id": "original"})
+        self.assertEqual(self.terminal.trace[-2:], ["read", "closed"])
+
     async def test_cancel_approval_consumer(self):
         stream = await self.start("/approve")
         task = asyncio.create_task(anext(stream))

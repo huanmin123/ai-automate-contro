@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
 
+from ai_automate_contro.app.agent_run_check import check_agent_run
 from ai_automate_contro.app.errors import UserFacingError
 from ai_automate_contro.app.parser import build_cplan_parser, build_parser
 from ai_automate_contro.client.commands import all_client_commands
@@ -31,6 +32,11 @@ def self_check_cli_boundaries() -> dict[str, Any]:
     cplan_create_dispatch_check = _check_cplan_create_dispatch_and_template_commands()
 
     main_forbidden = {
+        "mcp-browser",
+        "mcp-library",
+        "mcp-explore",
+        "mcp",
+        "agent-run",
         "cplan",
         "plan",
         "list",
@@ -45,6 +51,11 @@ def self_check_cli_boundaries() -> dict[str, Any]:
         "schedule",
     }
     cplan_required = {
+        "mcp-browser",
+        "mcp-library",
+        "mcp-explore",
+        "mcp",
+        "agent-run",
         "install-browser",
         "list",
         "template",
@@ -194,6 +205,7 @@ def self_check_cli_boundaries() -> dict[str, Any]:
         trigger_parent_action_check,
         runtime_boundary_check,
         _check_platform_overrides(),
+        check_agent_run(),
         schedule_management_check,
         cplan_create_dispatch_check,
         cplan_debug_prepare_boundary_check,

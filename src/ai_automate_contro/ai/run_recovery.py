@@ -127,21 +127,37 @@ class RunJournal:
             raise KeyError(run_id)
         return dict(row)
 
-    @classmethod
-    def lookup(cls, project_root: Path, run_id: str) -> dict:
+    @staticmethod
+    @contextmanager
+    def _existing(project_root: Path) -> Iterator[sqlite3.Connection]:
         """Read an existing journal without bootstrapping a project or acquiring a lease."""
         path = project_root.resolve() / ".keygen" / "ai-runs.sqlite"
         with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
+            yield db
+
+    @classmethod
+    def lookup(cls, project_root: Path, run_id: str) -> dict:
+        with cls._existing(project_root) as db:
             return cls._get(db, run_id)
 
     def get(self, run_id: str) -> dict:
         with self._transaction(read_only=True) as db:
             return self._get(db, run_id)
 
+    @staticmethod
+    def _pending(db: sqlite3.Connection) -> list[dict]:
+        return [dict(row) for row in db.execute(f"SELECT * FROM runs WHERE {_PENDING} ORDER BY rowid")]
+
+    @classmethod
+    def list_pending(cls, project_root: Path) -> list[dict]:
+        with cls._existing(project_root) as db:
+            db.execute("SELECT run_id FROM runs LIMIT 0")
+            return cls._pending(db)
+
     def pending(self) -> list[dict]:
         with self._transaction(read_only=True) as db:
-            return [dict(row) for row in db.execute(f"SELECT * FROM runs WHERE {_PENDING} ORDER BY rowid")]
+            return self._pending(db)
 
     @contextmanager
     def reserve(

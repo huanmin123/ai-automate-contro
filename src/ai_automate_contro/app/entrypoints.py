@@ -33,3 +33,7 @@ def _normalize_path_text(raw_path: str) -> str:
 
 def _looks_like_windows_absolute_path(text: str) -> bool:
     return len(text) >= 3 and text[1] == ":" and text[2] in {"\\", "/"}
+
+
+if __name__ == "__main__":
+    cplan()

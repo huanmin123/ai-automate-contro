@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import warnings
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -112,7 +113,7 @@ class AITerminalSummarizationMiddleware(SummarizationMiddleware):
         )
         self.project_root = project_root
         self.thread_id_provider = thread_id_provider
-        self.before_summary = lambda: None
+        self.summary_request = nullcontext
         self.cancelled = lambda: False
         self.budget = ContextBudget()
         self.request_inputs = lambda state: (None, [])
@@ -194,8 +195,8 @@ class AITerminalSummarizationMiddleware(SummarizationMiddleware):
             )
         prompt = self.summary_prompt.format(messages=formatted_messages).rstrip()
         self.budget.estimate(None, [], [HumanMessage(content=prompt)]).check()
-        self.before_summary()
-        response = self.model.invoke(prompt, config={"tags": [TAG_NOSTREAM]})
+        with self.summary_request():
+            response = self.model.invoke(prompt, config={"tags": [TAG_NOSTREAM]})
         if response.response_metadata.get("finish_reason") in ("length", "content_filter"):
             raise ValueError("模型返回的摘要不完整。")
         summary = response.text.strip()

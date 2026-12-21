@@ -42,6 +42,33 @@ class Handbook(TestCase):
         self.assertEqual([p["ok"] for p in result["pages"]], [True, True, False])
         self.assertNotIn("辅助文档", str(result))
 
+    def test_write_path_example_on_first_page(self):
+        root = Path(__file__).resolve().parents[1]
+        page, = call_ai_terminal_tool(NAME, root, dict(
+            automation_type="browser", actions=["write"]))["pages"]
+        text = "\n".join(page["lines"])
+        self.assertIn("output/text/daily/note.txt", text)
+        self.assertIn("回执的 `text/daily/note.txt`", text)
+        self.assertIn("output/text/json/note.txt", text)
+
+    def test_browser_session_guidance_and_continuation(self):
+        root = Path(__file__).resolve().parents[1]
+        result = call_ai_terminal_tool(NAME, root, dict(
+            automation_type="browser", actions=["open_browser", "close_browser"]))
+        self.assertTrue(result["ok"])
+        opened, closed = result["pages"]
+        first = "\n".join(opened["lines"])
+        for term in ("自动清理", "目标页", "观察回调", "post_run_inspection"):
+            self.assertIn(term, first)
+        self.assertIn("提前关闭", "\n".join(closed["lines"]))
+        self.assertTrue(opened["truncated"])
+        start = opened["next_line"]
+        more = call_ai_terminal_tool("read_project_file_slice", root, dict(
+            path=opened["path"], start_line=start, line_count=3))
+        source = (root / opened["path"]).read_text(encoding="utf8").splitlines()
+        self.assertEqual(opened["lines"][:start - 1] + [r["text"] for r in more["lines"]],
+                         source[:start + 2])
+
     def test_ambiguity_and_outside_link(self):
         self.write("browser/one/element.md", "first")
         self.write("browser/two/element.md", "second")

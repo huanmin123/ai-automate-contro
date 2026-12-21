@@ -1,6 +1,7 @@
 """Exercise physical log and JSONL records through the terminal registry."""
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -25,6 +26,33 @@ class RunTail(unittest.TestCase):
     def call(self, name, **kwargs):
         return call_ai_terminal_tool(name, self.root, dict(
             plan_path=str(self.entry), output_dir=str(self.directory), **kwargs))
+
+    def test_explicit_run_versus_latest_candidate(self):
+        other = self.root / "output/other"
+        self.logger.log("INFO", "target")
+        RunLogger(other, echo=False).log("INFO", "newer")
+        events_only = self.root / "output/events-only"
+        events_only.mkdir()
+        (events_only / "events.jsonl").write_text('{"message":"events only"}', encoding="utf8")
+        for i, path in enumerate((self.directory, other, events_only)):
+            timestamp = 1700000000 + i * 60
+            os.utime(path, (timestamp, timestamp))
+        for name, key in [("read_run_events", "events"), ("read_run_log", "lines")]:
+            with self.subTest(name=name):
+                explicit = self.call(name)
+                implicit = call_ai_terminal_tool(name, self.root, dict(plan_path=str(self.entry)))
+                for result, directory, expected in [(explicit, self.directory, "target"), (implicit, other, "newer")]:
+                    self.assertTrue(result["ok"])
+                    self.assertEqual(Path(result["output_dir"]), directory)
+                    self.assertEqual(Path(result["path"]).parent, directory)
+                    record, = result[key]
+                    if key == "events":
+                        self.assertEqual(record["message"], expected)
+                    else:
+                        self.assertIn(expected, record)
+        result = call_ai_terminal_tool("read_run_events", self.root,
+                                       dict(plan_path=str(self.entry), output_dir=str(events_only)))
+        self.assertEqual(result["events"], [{"message": "events only"}])
 
     def test_failure_without_fallback(self):
         error = "查询\u0085数量\u2028错误\u2029甲"

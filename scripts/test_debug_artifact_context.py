@@ -31,6 +31,72 @@ class DebugArtifact(unittest.TestCase):
     def read(self, path, relative="text/total.txt"):
         return json.loads(self.tool.invoke(dict(plan_path=str(path), relative_path=relative)))
 
+    def test_utf8_boundaries(self):
+        file = self.original.parent / "output/text/total.txt"
+        for data, limit, expected, complete in [
+            (b"", 0, "", True), (b"x", 0, "", False),
+            ("中�".encode(), 6, "中�", True),
+            ("中�".encode(), 5, "中", False),
+            ("中".encode(), 1, "", False),
+            (b"x\xff", 1, "x", False),
+            (b"a\r\n\r\n", 5, "a\r\n\r\n", True),
+        ]:
+            with self.subTest(data=data, limit=limit):
+                file.write_bytes(data)
+                result = json.loads(self.tool.invoke(dict(plan_path=str(self.original),
+                    relative_path="text/total.txt", max_bytes=limit)))
+                self.assertEqual(result["content"], expected)
+                self.assertIs(result["content_complete"], complete)
+                self.assertIs(result["truncated"], not complete)
+                self.assertEqual(result["line_count"], len(expected.splitlines()))
+                self.assertEqual(file.read_bytes(), data)
+
+    def test_literal_replacement_bytes(self):
+        file = self.original.parent / "output/text/total.txt"
+        for text, limit, offset, count in [
+            ("中��", 8, 3, 1), ("中��", 9, 3, 2), ("�开头", 9, 0, 1),
+            ("中�", 5, None, 0), ("普通", 6, None, 0), ("�", 0, None, 0),
+        ]:
+            with self.subTest(text=text, limit=limit):
+                data = text.encode()
+                file.write_bytes(data)
+                result = json.loads(self.tool.invoke(dict(
+                    plan_path=str(self.original), relative_path="text/total.txt", max_bytes=limit)))
+                self.assertTrue(result["ok"])
+                self.assertIs(result["truncated"], len(data) > limit)
+                self.assertEqual(result["content"].count("�"), count)
+                if not count:
+                    self.assertNotIn("encoding_evidence", result)
+                    continue
+                evidence = result["encoding_evidence"]
+                self.assertEqual(evidence["first_byte_offset"], offset)
+                self.assertEqual(evidence["occurrences"], count)
+                self.assertEqual(evidence["literal_codepoint"], "U+FFFD")
+                self.assertEqual(evidence["source_bytes_hex"], data[offset:offset + 3].hex())
+                self.assertIn("严格解码", evidence["note"])
+
+    def test_invalid_utf8(self):
+        file = self.original.parent / "output/text/total.txt"
+        for data in ("�".encode() + b"\xff", b"x\xff", b"x\xe4\xb8", b"x\xff" + b"a" * 64000):
+            with self.subTest(prefix=data[:3]):
+                file.write_bytes(data)
+                args = dict(plan_path=str(self.original), relative_path="text/total.txt")
+                result = self.read(self.original)
+                self.assertFalse(result["ok"])
+                self.assertNotIn("encoding_evidence", result)
+                self.assertEqual(result["error_type"], "UnicodeDecodeError")
+                self.assertIn("utf-8", result["error"])
+                self.assertEqual(context_update_from_tool_result("read_output_artifact", args, result), {})
+                self.assertEqual(file.read_bytes(), data)
+
+    def test_binary_metadata(self):
+        (self.original.parent / "output/file.bin").write_bytes(b"\xff")
+        result = self.read(self.original, "file.bin")
+        self.assertTrue(result["ok"])
+        self.assertIsNone(result["content"])
+        self.assertNotIn("content_complete", result)
+        self.assertNotIn("encoding_evidence", result)
+
     def test_switch_from_original(self):
         state = {"current_plan_path": str(self.original)}
         args = dict(workspace=str(self.workspace))

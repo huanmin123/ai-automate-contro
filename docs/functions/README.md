@@ -23,3 +23,4 @@
 17. [Excel 表格处理 Cookbook](./Excel表格处理Cookbook.md)
 18. [场景模板 Cookbook](./场景模板Cookbook.md)
 19. [功能设计示例](./功能设计示例.md)
+20. [外部 Agent 自动化执行设计（CLI、MCP 与 SDK）](./外部Agent自动化执行设计.md)

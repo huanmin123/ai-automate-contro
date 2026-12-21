@@ -15,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from ai_automate_contro.ai.terminal import AITerminal
 from ai_automate_contro.debug.workspace_lifecycle import create_debug_workspace
 from ai_automate_contro.engine.executor import execute_plan
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.types import Interrupt
 
 
 def work_plan(objective: str, first_step: str, *steps: str):
@@ -136,8 +137,41 @@ class TerminalRequests(unittest.TestCase):
         self.assertIsNone(data["estimated_tokens"])
         self.assertIsNone(data["context_window"]["estimated_usage_ratio"])
 
+    def test_current_answer_preserves_whitespace(self):
+        terminal = self.terminal()
+        for text in ("上一轮已完成", "  原文\t\r\n", "\n", ""):
+            with self.subTest(text=text):
+                self.replies = [text]
+                self.assertEqual(terminal.ask_once("probe")["assistant_message"], text)
+
+    def test_no_answer_from_previous_turn(self):
+        terminal = self.terminal()
+        old = AIMessage(content="上一轮已完成")
+        self.assertEqual(terminal._last_assistant_message([]), "")
+        for last in (
+            HumanMessage(content="新请求"),
+            ToolMessage(content="result", tool_call_id="t"),
+            AIMessage(content="计划中", tool_calls=[dict(name="tool", args={}, id="t")]),
+            AIMessage(content="未执行", invalid_tool_calls=[dict(name="tool", args="{", id="t", error="bad")]),
+        ):
+            with self.subTest(last=last):
+                self.assertEqual(terminal._last_assistant_message([old, last]), "")
+
+    def test_interrupt_overrides_assistant_text(self):
+        terminal = self.terminal()
+        request = dict(name="apply_debug_patch_after_approval", args={"workspace": "unused"})
+        state = {"messages": [AIMessage(content="还未确认")],
+                 "__interrupt__": [Interrupt(value={"action_requests": [request]})]}
+        with patch.object(terminal, "_invoke_agent_text", return_value=state):
+            result = terminal.ask_once("probe")
+        self.assertTrue(result["pending_approval"])
+        self.assertEqual(result["approval_requests"], [request])
+        self.assertEqual(result["assistant_message"], "")
+
     def test_reject_resumes_in_separate_turn(self):
         terminal = self.terminal()
+        self.replies = ["上一轮已完成"]
+        self.assertEqual(terminal.ask_once("first")["assistant_message"], "上一轮已完成")
         self.replies = [("apply_debug_patch_after_approval", {"workspace": "unused", "approved": True}), "rejected"]
         turns = []
 
@@ -146,7 +180,10 @@ class TerminalRequests(unittest.TestCase):
             return self.send(request, **kwargs)
 
         with patch.object(httpx.Client, "send", side_effect=record):
-            self.assertTrue(terminal.ask_once("probe")["pending_approval"])
+            pending = terminal.ask_once("probe")
+            self.assertTrue(pending["pending_approval"])
+            self.assertTrue(pending["approval_requests"])
+            self.assertEqual(pending["assistant_message"], "")
             self.assertEqual(turns, [terminal._request_turn_id])
             terminal.do_reject("do not apply")
         self.assertEqual(len(turns), 2)

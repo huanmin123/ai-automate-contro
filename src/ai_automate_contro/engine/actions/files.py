@@ -25,6 +25,21 @@ def observe_writes(callback):
         _write_observer.reset(token)
 
 
+def record_write_receipt(
+    receipts: dict[str, Any], output_root: Path, path: Path, category: str, append: bool, match: bool | None
+) -> None:
+    if not path.is_relative_to(output_root):
+        return
+    items = receipts["items"]
+    if len(items) >= 20:
+        receipts["truncated"] = True
+        return
+    item = {"type": category, "relative_path": path.relative_to(output_root).as_posix(), "append": append}
+    if match is not None:
+        item["matches_previous_text_extract"] = match
+    items.append(item)
+
+
 def observing_writes() -> bool:
     return _write_observer.get() is not None
 

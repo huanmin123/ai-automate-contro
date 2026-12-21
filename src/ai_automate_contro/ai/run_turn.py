@@ -225,11 +225,16 @@ class RunTurn:
                 signature=signature, thread_id=thread_id, turn_id=turn_id, call_id=call_id,
             ))
             with self.lock:
-                if self.cancelled():
-                    raise RunBlocked("终端运行轮次已停止。")
-                self.started = True
-                self._run_ids.append(run_id)
-                self.final_stop = False
+                cancelled = self.cancelled()
+                if not cancelled:
+                    self.started = True
+                    self._run_ids.append(run_id)
+                    self.final_stop = False
+            if cancelled:
+                # Settle before raising. Exceptional reservation exits stay unknown.
+                reservation.not_started()
+                local.close()
+                raise RunBlocked("终端运行轮次已停止。")
             outcome = {}
             try:
                 yield outcome

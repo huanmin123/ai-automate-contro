@@ -1,7 +1,8 @@
 """Exercise ordinary turn settlement through the real offline agent and executor."""
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+import sqlite3
 from threading import Event
 import unittest
 from unittest.mock import patch
@@ -51,6 +52,90 @@ class TurnRecovery(unittest.TestCase):
         result = json.loads(tool["content"])
         self.assertFalse(result["ok"])
         self.assertIn("ai recovery", result["error"])
+
+    def cancel_reserved(self, *, close=False, fail_update=False):
+        journal = RunJournal(self.root)
+        if fail_update:
+            with closing(sqlite3.connect(journal.path)) as db, db:
+                db.execute("""CREATE TRIGGER refuse_settlement BEFORE UPDATE ON runs
+                              BEGIN SELECT RAISE(ABORT, 'settlement failed'); END""")
+        turn = RunTurn(self.agent, Event())
+        reserve = RunJournal.reserve
+        registered = []
+
+        @contextmanager
+        def intercept(instance, **request):
+            with reserve(instance, **request) as reservation:
+                registered.append(journal.get(request["run_id"]))
+                if close:
+                    turn.close(False)
+                else:
+                    turn.stop.set()
+                yield reservation
+
+        token = current_turn.set(turn)
+        try:
+            with plan_call({"name": "run_plan", "id": "original"}, "thread", "turn"), \
+                    patch.object(RunJournal, "reserve", intercept):
+                result = plan_tools.run_plan_tool(self.root, self.plan_path)
+        finally:
+            current_turn.reset(token)
+            turn.close(False)
+        initial, = registered
+        self.assertEqual(initial["status"], "running")
+        self.execute.assert_not_called()
+        self.assertFalse(turn.started)
+        self.assertEqual(turn.recovery_hint(), "")
+        self.assertFalse(result["ok"])
+        self.assertFalse((self.plan_path.parent / "output").exists())
+        return journal, journal.get(initial["run_id"]), result
+
+    def reserve_again(self, journal, call_id):
+        return journal.reserve(run_id="another", source=self.plan_path, entry=self.plan_path,
+                               signature="test", output_dir=self.plan_path.parent / "output/new-another",
+                               thread_id="thread", turn_id="new-turn", call_id=call_id)
+
+    def check_not_started(self, close):
+        journal, record, result = self.cancel_reserved(close=close)
+        self.assertEqual(result["error_type"], "RunBlocked")
+        self.assertIn("终端运行轮次已停止", result["error"])
+        self.assertEqual(record["status"], "not_started")
+        self.assertTrue(record["finished_at"])
+        self.assertEqual(journal.pending(), [])
+        with self.assertRaises(RunBlocked), self.reserve_again(journal, "original"):
+            self.fail("replayed original call")
+        with self.reserve_again(journal, "fresh") as reservation:
+            reservation.not_started()
+
+    def test_stop_before_handoff(self):
+        self.check_not_started(False)
+
+    def test_close_before_handoff(self):
+        self.check_not_started(True)
+
+    def test_settlement_failure_before_handoff(self):
+        journal, record, result = self.cancel_reserved(fail_update=True)
+        self.assertEqual(result["error"], "settlement failed")
+        self.assertEqual(record["status"], "running")
+        self.assertEqual(journal.pending(), [record])
+        with self.assertRaises(RunBlocked), self.reserve_again(journal, "fresh"):
+            self.fail("ignored pending run")
+
+    def test_stop_after_handoff_without_output(self):
+        turn = RunTurn(self.agent, Event())
+        token = current_turn.set(turn)
+        try:
+            with plan_call({"name": "run_plan", "id": "entered"}, "thread", "turn"):
+                with turn.execution(self.root, self.plan_path, self.plan_path.parent / "output/new-entered", "entered"):
+                    turn.stop.set()
+        finally:
+            current_turn.reset(token)
+            turn.close(False)
+        self.assertIn("ai recovery show entered", turn.recovery_hint())
+        journal = RunJournal(self.root)
+        self.assertEqual(journal.get("entered")["status"], "unknown")
+        with self.assertRaises(RunBlocked), self.reserve_again(journal, "fresh"):
+            self.fail("ignored execution handoff")
 
     def test_success(self):
         self.replies.append("done")

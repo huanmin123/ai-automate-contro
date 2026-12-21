@@ -1,5 +1,7 @@
 """Exercise a new task thread with real checkpoints, tools and local run evidence."""
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 import json
 from pathlib import Path
 import unittest
@@ -9,6 +11,7 @@ import test_acceptance_guard as guard
 from test_terminal_requests import REVIEW_AND_RUN
 from ai_automate_contro.ai.image_attachments import ImageAttachment
 from ai_automate_contro.ai.run_recovery import RunJournal, latest_for_source
+from ai_automate_contro.app.cli import run_cli
 from ai_automate_contro.debug.workspace_lifecycle import create_debug_workspace
 
 
@@ -167,6 +170,31 @@ class TaskRecovery(unittest.TestCase):
         self.assertEqual(agent._work_plan_state()["goal"]["status"], "completed")
         self.assertIn("工作目标", self.command(agent, "/resume --task offline", error=True))
         self.assertEqual(agent.thread_id, "offline")
+
+    def test_invalid_history_matches_recovery_show(self):
+        agent = self.terminal()
+        self.successful_run(agent)
+        record = self.successful_run(agent)
+        for key, other in (("state", "result"), ("result", "state")):
+            path = Path(record["output_dir"]) / (key + ".json")
+            original = path.read_bytes()
+            prefix = json.dumps(json.loads(original))[:-1]
+            for tail in ('"extra":NaN', '"extra":1e999', '"extra":"\\ud800"', '"status":"passed"'):
+                with self.subTest(key=key, tail=tail):
+                    path.write_bytes((prefix + "," + tail + "}").encode())
+                    output = StringIO()
+                    with redirect_stdout(output):
+                        code = run_cli(self.root, ["ai", "recovery", "show", record["run_id"]])
+                    self.assertEqual(code, 0)
+                    evidence = json.loads(output.getvalue())["local_evidence"]
+                    self.assertEqual(evidence[other]["data"]["status"], "passed")
+                    self.assertIn("error", evidence[key])
+                    system = self.request(agent)
+                    self.assertNotIn(HINT, system)
+                    self.assertIn("无法复核历史执行证据", system)
+                    self.assertIn(evidence[key]["error"], system)
+            path.write_bytes(original)
+            self.assertIn(HINT + " run_id=" + record["run_id"], self.request(agent))
 
     def test_expiry_drift_and_evidence_identity(self):
         agent = self.terminal()

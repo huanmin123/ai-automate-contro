@@ -43,7 +43,7 @@ def _run_recovery(project_root: Path, args) -> int:
         from ai_automate_contro.ai.run_recovery import RunJournal
 
         if args.recovery_command == "list":
-            payload = {"runs": RunJournal(project_root).pending()}
+            payload = {"runs": RunJournal.list_pending(project_root)}
         elif args.recovery_command == "show":
             from ai_automate_contro.ai.run_evidence import local_evidence
 
@@ -309,11 +309,36 @@ def run_cplan_cli(project_root: Path, argv: list[str] | None = None) -> int:
 
 def _run_cplan_cli(project_root: Path, argv: list[str] | None = None) -> int:
     parser = build_cplan_parser()
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments[:1] == ["agent-run"]:
+        from ai_automate_contro.app.agent_run import run_agent_cli
+
+        return run_agent_cli(project_root, parser, arguments)
     args = parser.parse_args(argv)
 
     browser_install_result = _run_install_browser_command(args)
     if browser_install_result is not None:
         return browser_install_result
+
+    if args.cplan_command == "mcp-browser":
+        from ai_automate_contro.app.agent_browser import serve
+
+        return serve(project_root, args.url, path_from_text(args.path).absolute())
+
+    if args.cplan_command == "mcp-library":
+        from ai_automate_contro.app.agent_library import serve
+
+        return serve(project_root, [path_from_text(file).resolve() for file in args.file])
+
+    if args.cplan_command == "mcp-explore":
+        from ai_automate_contro.app.agent_explore import serve
+
+        return serve(project_root, args.url, path_from_text(args.path).absolute())
+
+    if args.cplan_command == "mcp":
+        from ai_automate_contro.app.agent_mcp import serve
+
+        return serve(project_root, path_from_text(args.file).resolve())
 
     if args.cplan_command == "self-check":
         if args.self_check_command == "cli":
