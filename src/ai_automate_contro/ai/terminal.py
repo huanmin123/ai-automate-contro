@@ -1042,10 +1042,21 @@ class AITerminal(
             content=build_human_message_content(text, attachments),
             additional_kwargs=build_human_message_additional_kwargs(attachments),
         )
-        return self.graph.invoke(
-            {"messages": [message]},
-            config=self._graph_config(),
-        )
+        previous_running = getattr(self, "_graph_running", False)
+        self._graph_running = True
+        try:
+            result = self.graph.invoke(
+                {"messages": [message]},
+                config=self._graph_config(),
+            )
+        except BaseException:
+            self._discard_pending_context_state(self.thread_id)
+            raise
+        finally:
+            self._graph_running = previous_running
+            self._clear_work_plan_overlay()
+        self._flush_pending_context_state(self.thread_id)
+        return result
 
     def _invoke_agent_text_streaming(
         self,
@@ -1064,7 +1075,10 @@ class AITerminal(
         final_state: dict[str, Any] | None = None
         streamed = False
         suppress_stream_output = False
+        cancelled = False
         indicator = self._start_thinking_indicator()
+        previous_running = getattr(self, "_graph_running", False)
+        self._graph_running = True
         try:
             for event in self.graph.stream(
                 graph_input,
@@ -1074,6 +1088,7 @@ class AITerminal(
                 if self._stream_turn_cancelled(turn_id):
                     suppress_stream_output = True
                     if turn_id is not None:
+                        cancelled = True
                         break
                 mode, payload = _split_stream_event(event)
                 if mode == "values" and isinstance(payload, dict):
@@ -1094,7 +1109,12 @@ class AITerminal(
                     indicator = None
                     streamed = True
                 self._stream_response_text(chunk_text)
+        except BaseException:
+            self._discard_pending_context_state(self.thread_id)
+            raise
         finally:
+            self._graph_running = previous_running
+            self._clear_work_plan_overlay()
             if indicator is not None:
                 self._stop_thinking_indicator(indicator)
         if streamed and not suppress_stream_output:
@@ -1103,6 +1123,10 @@ class AITerminal(
             state = self.graph.get_state(self._graph_config())
             values = getattr(state, "values", {})
             final_state = values if isinstance(values, dict) else {}
+        if cancelled:
+            self._discard_pending_context_state(self.thread_id)
+        else:
+            self._flush_pending_context_state(self.thread_id)
         return final_state, streamed
 
     def _prepare_input_attachments(self, text: str) -> tuple[str, list[ImageAttachment]]:
@@ -1128,6 +1152,7 @@ class AITerminal(
             self._emit_event(AITerminalEvent("assistant_done"))
 
     def close(self) -> None:
+        self._discard_pending_context_state()
         if getattr(self, "_verification_scope", None) is not None and self.cancel_verification(closing=True):
             return
         if cancel_runs(self, closing=True):

@@ -7,6 +7,7 @@ from typing import Any
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langgraph.types import Command, Interrupt
 
+from ai_automate_contro.ai.run_turn import current_turn
 from ai_automate_contro.ai.session_compression import (
     MANUAL_COMPRESS_KEEP_MESSAGES,
     archive_messages,
@@ -98,6 +99,18 @@ class AITerminalStateMixin:
         work_plan_summary = values.get("work_plan_summary")
         if isinstance(work_plan_summary, str) and work_plan_summary:
             result["work_plan_summary"] = work_plan_summary
+        overlay = getattr(self, "_work_plan_overlay", None)
+        if isinstance(overlay, dict):
+            for key in ("work_plan_items", "work_plan_summary", "work_plan_goal"):
+                result.pop(key, None)
+            overlay_items = overlay.get("items")
+            if isinstance(overlay_items, list):
+                result["work_plan_items"] = overlay_items
+            if overlay.get("goal"):
+                result["work_plan_goal"] = overlay["goal"]
+            overlay_summary = overlay.get("summary")
+            if isinstance(overlay_summary, str) and overlay_summary:
+                result["work_plan_summary"] = overlay_summary
         runtime_context = getattr(self, "_runtime_context_state", {})
         if isinstance(runtime_context, dict):
             result = merge_terminal_context(result, {
@@ -119,7 +132,51 @@ class AITerminalStateMixin:
                 runtime_context = {}
                 self._runtime_context_state = runtime_context
             runtime_context.update(runtime_update)
+        if getattr(self, "_graph_running", False):
+            pending_by_thread = getattr(self, "_pending_context_state", None)
+            if not isinstance(pending_by_thread, dict):
+                pending_by_thread = {}
+                self._pending_context_state = pending_by_thread
+            pending = pending_by_thread.get(self.thread_id)
+            if not isinstance(pending, dict):
+                pending = {}
+                pending_by_thread[self.thread_id] = pending
+            pending.update(update)
+            return
         self.graph.update_state(self._graph_config(), update)
+
+    def _clear_work_plan_overlay(self) -> None:
+        self._work_plan_overlay = None
+
+    def _discard_pending_context_state(self, thread_id: str | None = None) -> None:
+        pending = getattr(self, "_pending_context_state", None)
+        if not isinstance(pending, dict):
+            return
+        if thread_id is None:
+            pending.clear()
+        else:
+            pending.pop(thread_id, None)
+
+    def _flush_pending_context_state(self, thread_id: str) -> None:
+        pending_by_thread = getattr(self, "_pending_context_state", None)
+        if not isinstance(pending_by_thread, dict):
+            return
+        pending = pending_by_thread.get(thread_id)
+        if not pending:
+            return
+        turn = current_turn.get()
+        if turn is not None and turn.cancelled():
+            pending_by_thread.pop(thread_id, None)
+            return
+        config = {
+            "recursion_limit": self.graph_recursion_limit,
+            "configurable": {"thread_id": thread_id},
+        }
+        state = self.graph.get_state(config)
+        if getattr(state, "interrupts", ()):
+            return
+        self.graph.update_state(config, pending)
+        pending_by_thread.pop(thread_id, None)
 
     def _before_tool_call(self, tool_name: str, arguments: dict[str, Any]) -> None:
         if tool_name == "update_work_plan":
@@ -183,6 +240,11 @@ class AITerminalStateMixin:
         })
 
     def _work_plan_command(self, message: ToolMessage, update: dict[str, Any]) -> Command:
+        self._work_plan_overlay = {
+            "items": update["work_plan_items"],
+            "summary": update["work_plan_summary"],
+            "goal": update.get("work_plan_goal"),
+        }
         self._emit_work_plan_updated(update["work_plan_items"], update["work_plan_summary"], update["work_plan_goal"])
         # Return the update to the running graph so its next checkpoint includes the plan.
         return Command(update={"messages": [message], **update})
@@ -198,13 +260,20 @@ class AITerminalStateMixin:
             self._sync_current_session_index()
 
     def _work_plan_state(self) -> dict[str, Any]:
-        values = self.graph.get_state(self._graph_config()).values
-        items = values.get("work_plan_items")
-        summary = values.get("work_plan_summary")
+        overlay = getattr(self, "_work_plan_overlay", None)
+        if isinstance(overlay, dict):
+            items = overlay.get("items")
+            summary = overlay.get("summary")
+            goal = overlay.get("goal")
+        else:
+            values = self.graph.get_state(self._graph_config()).values
+            items = values.get("work_plan_items")
+            summary = values.get("work_plan_summary")
+            goal = values.get("work_plan_goal")
         return {
             "items": items if isinstance(items, list) else [],
             "summary": summary if isinstance(summary, str) else "",
-            **({"goal": values["work_plan_goal"]} if values.get("work_plan_goal") else {}),
+            **({"goal": goal} if goal else {}),
         }
 
     def _emit_work_plan_updated(self, items: list[dict[str, Any]], summary: str, goal: dict[str, Any] | None) -> None:
