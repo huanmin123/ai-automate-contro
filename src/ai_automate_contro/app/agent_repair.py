@@ -16,6 +16,7 @@ _ARTIFACTS = {
     "failure_screenshots": "failure-screenshots",
     "failure_htmls": "failure-html",
     "failure_page_states": "failure-page-state",
+    "failure_variables": "failure-variables",
     "failure_desktop_states": "failure-desktop-state",
     "failure_desktop_screenshots": "failure-desktop-screenshots",
 }

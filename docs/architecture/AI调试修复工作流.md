@@ -130,9 +130,11 @@ AI 终端应用补丁还必须经过 LangChain `HumanInTheLoopMiddleware`。模�
 - `failure-page-state/`: 失败时的 URL、title、browser、page、step 以及截图/HTML 路径。
 - `failure-variables/`: 失败时刻的变量快照，包含 step、action、step_name 和当时的全部变量值，用于核对本次输入与页面实际结果的关联。
 
-截图只能说明“用户看到什么”，HTML DOM 才能说明“自动化应该如何定位”。AI 终端分析失败时应优先调用 `analyze_latest_run_failure` 读取状态、日志、事件、失败 HTML、页面状态和桌面失败状态；只有配置开启时才读取失败截图。
+截图只能说明“用户看到什么”，HTML DOM 才能说明“自动化应该如何定位”。AI 终端分析失败时应优先调用 `analyze_latest_run_failure` 读取状态、日志、事件、失败 HTML、页面状态、变量快照和桌面失败状态；只有配置开启时才读取失败截图。
 
 `analyze_latest_run_failure` 还会对失败 HTML 做轻量 DOM 摘要，提取常见交互元素、关键属性和 selector 提示，例如 `id`、`name`、`placeholder`、`autocomplete`、`aria-label`。这样 AI 或人工排查不需要先打开完整 HTML，也能快速看到页面上真正存在的输入框、按钮、链接和表单。
+
+`analyze_latest_run_failure` 同时读取 `failure-variables/`，返回 `failure_variables` 快照路径和 `variable_snapshots`（含 `path`、`step`、`action`、`step_name` 与 `variables`，最多前 5 个，与失败步骤匹配的快照优先），用于核对失败步骤的本次输入与业务结果。失败修复绑定失败运行时，`failure_variables` 引用也会校验属于本次运行目录。快照无法解析时报告包含文件路径的错误。
 
 桌面失败时，`analyze_latest_run_failure` 会读取 `failure-desktop-state/`，返回 `desktop_diagnostics` 和 `desktop_repair_suggestions`。AI 应先按建议检查 `desktop_diagnostics.capability_matrix.limitations`，再检查 `diagnostics.window.near_matches` 修正 Window Query，并按 `diagnostics.element.near_matches` 和 `selector_hints` 修正 Element Locator。AI 终端上下文会保留最近桌面失败的状态、诊断数量、修复建议和失败 state 路径摘要；只有配置开启时才会出现失败截图路径。
 

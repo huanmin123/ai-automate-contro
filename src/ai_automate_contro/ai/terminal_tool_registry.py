@@ -111,7 +111,7 @@ AI_TERMINAL_TOOL_SPECS: dict[str, ToolSpec] = {
         "evidence",
         terminal_tools.analyze_latest_run_failure_tool,
         AnalyzeLatestRunFailureArgs,
-        "分析最近一次失败运行的证据，包括日志、事件、截图、HTML、页面状态、DOM 摘要和桌面 diagnostics 修复建议。",
+        "分析最近一次失败运行的证据，包括日志、事件、截图、HTML、页面状态、变量快照、DOM 摘要和桌面 diagnostics 修复建议。",
     ),
     "apply_debug_patch_after_approval": ToolSpec(
         "debug",

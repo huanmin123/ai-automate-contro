@@ -303,6 +303,61 @@ class DiagnosisTests(unittest.TestCase):
         last = dict(first, value="#last")
         self.assertNotEqual(_canonical_operations([first, last]), _canonical_operations([last, first]))
 
+    def test_failure_variable_snapshots_exposed(self):
+        self.fixture()
+        snapshot = self.run / "failure-variables/step-3-wait.json"
+        write(snapshot, dict(step=3, action="wait", step_name="下单", variables={"order": "ORD-1"}))
+        result = json.loads((self.run / "result.json").read_bytes())
+        result["failure_variables"] = [str(snapshot.resolve())]
+        write(self.run / "result.json", result)
+        analysis = self.tool("analyze_latest_run_failure", plan_path=str(self.plan))
+        self.assertTrue(analysis["ok"], analysis)
+        self.assertEqual(analysis["failure_variables"], [str(snapshot.resolve())])
+        self.assertEqual(analysis["variable_snapshots"], [{
+            "path": str(snapshot.resolve()),
+            "step": 3,
+            "action": "wait",
+            "step_name": "下单",
+            "variables": {"order": "ORD-1"},
+        }])
+        self.assertTrue(any("variable_snapshots" in hint for hint in analysis["hints"]), analysis["hints"])
+
+    def test_failure_variables_missing_has_no_snapshot_hint(self):
+        self.fixture()
+        analysis = self.tool("analyze_latest_run_failure", plan_path=str(self.plan))
+        self.assertEqual(analysis["failure_variables"], [])
+        self.assertEqual(analysis["variable_snapshots"], [])
+        self.assertFalse(any("variable_snapshots" in hint for hint in analysis["hints"]), analysis["hints"])
+
+    def test_failure_variables_prioritize_failed_step_and_limit_five(self):
+        self.fixture()
+        for number in range(1, 7):
+            write(
+                self.run / f"failure-variables/step-{number:03d}-wait.json",
+                dict(step=number, action="wait", step_name=f"步骤{number}", variables={"order": f"ORD-{number}"}),
+            )
+        analysis = self.tool("analyze_latest_run_failure", plan_path=str(self.plan))
+        self.assertEqual(len(analysis["failure_variables"]), 6)
+        self.assertEqual([item["step"] for item in analysis["variable_snapshots"]], [3, 1, 2, 4, 5])
+        self.assertEqual(analysis["variable_snapshots"][0]["variables"], {"order": "ORD-3"})
+        write(
+            self.run / "events.jsonl",
+            dict(message="step failed", level="ERROR",
+                 fields=dict(step=6, top_level_step=6, action="wait", error=self.error)),
+        )
+        later = self.tool("analyze_latest_run_failure", plan_path=str(self.plan))
+        self.assertEqual([item["step"] for item in later["variable_snapshots"]], [6, 1, 2, 3, 4])
+        self.assertEqual(later["variable_snapshots"][0]["variables"], {"order": "ORD-6"})
+
+    def test_corrupted_variable_snapshot_reports_path(self):
+        self.fixture()
+        snapshot = self.run / "failure-variables/step-3-wait.json"
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        snapshot.write_text("{broken", encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "变量快照无法解析") as caught:
+            self.tool("analyze_latest_run_failure", plan_path=str(self.plan))
+        self.assertIn(str(snapshot.resolve()), str(caught.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

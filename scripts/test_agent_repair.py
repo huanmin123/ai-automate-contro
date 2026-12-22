@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 sys.path.insert(0, str(ROOT / "src"))
 
-from ai_automate_contro.app.agent_repair import _check_desktop_target
+from ai_automate_contro.app.agent_repair import _check_desktop_target, _check_reports
 
 
 class DesktopEvidence(unittest.TestCase):
@@ -29,6 +29,29 @@ class DesktopEvidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "不匹配"):
             _check_desktop_target(diagnosis, "delete")
         _check_desktop_target(diagnosis, "order")
+
+
+class ReportEvidence(unittest.TestCase):
+    def test_failure_variables_ref_must_belong_to_run(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        entry = root / "plans/order/plan.json"
+        entry.parent.mkdir(parents=True)
+        entry.write_text("{}", encoding="utf-8")
+        run = entry.parent / "output/run"
+        run.mkdir(parents=True)
+        report = dict(status="failed", plan_path=str(entry), output_dir=str(run), error="boom")
+        (run / "state.json").write_text(json.dumps(report), encoding="utf-8")
+        outside = root / "outside.json"
+        outside.write_text("{}", encoding="utf-8")
+        (run / "result.json").write_text(json.dumps(dict(report, failure_variables=[str(outside)])), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "现场引用不属于本次运行"):
+            _check_reports(entry, run, "boom")
+        snapshot = run / "failure-variables" / "step-003-wait.json"
+        snapshot.parent.mkdir()
+        snapshot.write_text(json.dumps(dict(step=3, action="wait", step_name="下单", variables={"order": "ORD-1"})),
+                             encoding="utf-8")
+        (run / "result.json").write_text(json.dumps(dict(report, failure_variables=[str(snapshot)])), encoding="utf-8")
+        _check_reports(entry, run, "boom")
 
 
 class AgentRepair(unittest.IsolatedAsyncioTestCase):

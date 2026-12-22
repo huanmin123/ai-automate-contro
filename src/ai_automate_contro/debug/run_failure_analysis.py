@@ -64,6 +64,13 @@ def analyze_latest_run_failure_tool(
         result_key="failure_page_states",
         directory_name="failure-page-state",
     )
+    failure_variables = collect_failure_files(
+        run_output_dir,
+        result,
+        result_key="failure_variables",
+        directory_name="failure-variables",
+    )
+    variable_snapshots = collect_variable_snapshots(failure_variables, failed_step)
     failure_desktop_screenshots = collect_failure_files(
         run_output_dir,
         result,
@@ -87,6 +94,7 @@ def analyze_latest_run_failure_tool(
         failed_step=failed_step,
         events=events,
         desktop_diagnostics=desktop_diagnostics,
+        variable_snapshots=variable_snapshots,
     )
 
     analysis = {
@@ -102,6 +110,8 @@ def analyze_latest_run_failure_tool(
         "failure_screenshots": failure_screenshots,
         "failure_htmls": failure_htmls,
         "failure_page_states": failure_page_states,
+        "failure_variables": failure_variables,
+        "variable_snapshots": variable_snapshots,
         "failure_desktop_screenshots": failure_desktop_screenshots,
         "failure_desktop_states": failure_desktop_states,
         "desktop_diagnostics": desktop_diagnostics,
@@ -224,6 +234,39 @@ def collect_failure_files(run_output_dir: Path, result: Any, *, result_key: str,
     if failure_dir.exists():
         files.extend(str(path.resolve()) for path in sorted(failure_dir.glob("*")) if path.is_file())
     return sorted(dict.fromkeys(files))
+
+
+def collect_variable_snapshots(
+    paths: list[str],
+    failed_step: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    snapshots: list[dict[str, Any]] = []
+    for raw_path in paths:
+        path = Path(raw_path)
+        try:
+            payload = read_json_if_exists(path)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"变量快照无法解析：{path}") from exc
+        if not isinstance(payload, dict):
+            continue
+        variables = payload.get("variables")
+        snapshots.append(
+            {
+                "path": str(path),
+                "step": payload.get("step"),
+                "action": first_string(payload.get("action"), ""),
+                "step_name": first_string(payload.get("step_name"), ""),
+                "variables": variables if isinstance(variables, dict) else {},
+            }
+        )
+    step_number = failed_step.get("step") if isinstance(failed_step, dict) else None
+    action = first_string(failed_step.get("action"), "") if isinstance(failed_step, dict) else ""
+    if type(step_number) is int:
+        snapshots.sort(
+            key=lambda item: 0 if item.get("step") == step_number
+            and (not action or item.get("action") == action) else 1
+        )
+    return snapshots[:5]
 
 
 def collect_desktop_diagnostics(state_paths: list[str]) -> list[dict[str, Any]]:
@@ -554,6 +597,7 @@ def build_failure_hints(
     failed_step: dict[str, Any] | None,
     events: list[dict[str, Any]],
     desktop_diagnostics: list[dict[str, Any]] | None = None,
+    variable_snapshots: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     text = " ".join(
         [
@@ -567,6 +611,10 @@ def build_failure_hints(
     if desktop_diagnostics:
         hints.append(
             "Desktop failure evidence is available; inspect desktop_diagnostics and desktop_repair_suggestions before changing the plan."
+        )
+    if variable_snapshots:
+        hints.append(
+            "Failure-time variable snapshots are available; compare variable_snapshots with the failed step inputs and expected values."
         )
     if "desktop" in text and ("window" in text or "窗口" in text):
         hints.append("Desktop window query may be wrong; compare failed Window Query with diagnostics.window.near_matches.")

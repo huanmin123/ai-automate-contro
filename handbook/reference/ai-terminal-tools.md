@@ -525,7 +525,7 @@ AI 终端工具是 plan 级终端能力，只服务 AI 终端创建、管理、�
 
 ### analyze_latest_run_failure
 
-分析最近一次失败运行的证据，包括日志、事件、截图、HTML、页面状态、DOM 摘要和桌面 diagnostics 修复建议。
+分析最近一次失败运行的证据，包括日志、事件、截图、HTML、页面状态、变量快照、DOM 摘要和桌面 diagnostics 修复建议。
 
 权限：非 protected；不需要 project_root。
 
@@ -538,7 +538,7 @@ AI 终端工具是 plan 级终端能力，只服务 AI 终端创建、管理、�
 
 行为要点：
 
-- 汇总 `state.json`、`result.json`、`events.jsonl`、`commands.jsonl`、`run.log` 尾部、`report.md` 预览，以及 `failure-screenshots/`、`failure-html/`、`failure-page-state/`、`failure-desktop-screenshots/`、`failure-desktop-state/` 清单。
+- 汇总 `state.json`、`result.json`、`events.jsonl`、`commands.jsonl`、`run.log` 尾部、`report.md` 预览，以及 `failure-screenshots/`、`failure-html/`、`failure-page-state/`、`failure-variables/`、`failure-desktop-screenshots/`、`failure-desktop-state/` 清单。`failure_variables` 返回变量快照路径，`variable_snapshots` 直接给出快照的 `path`、`step`、`action`、`step_name` 和 `variables`（最多前 5 个，与失败步骤匹配的快照优先），用于核对失败步骤的本次输入与业务结果。
 - 识别失败步骤并带出 plan 上下文与修复提示；是 `prepare_failure_debug_workspace` 和 `propose_debug_fix` 的证据来源。
 
 示例：
