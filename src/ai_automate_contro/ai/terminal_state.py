@@ -126,23 +126,30 @@ class AITerminalStateMixin:
             for key, value in update.items()
             if key in CONTEXT_STATE_KEYS and isinstance(value, str) and value
         }
+        if getattr(self, "_graph_running", False):
+            with self._ensure_turn_lock():
+                if runtime_update:
+                    runtime_context = getattr(self, "_runtime_context_state", None)
+                    if not isinstance(runtime_context, dict):
+                        runtime_context = {}
+                        self._runtime_context_state = runtime_context
+                    runtime_context.update(runtime_update)
+                pending_by_thread = getattr(self, "_pending_context_state", None)
+                if not isinstance(pending_by_thread, dict):
+                    pending_by_thread = {}
+                    self._pending_context_state = pending_by_thread
+                pending = pending_by_thread.get(self.thread_id)
+                if not isinstance(pending, dict):
+                    pending = {}
+                    pending_by_thread[self.thread_id] = pending
+                pending.update(update)
+            return
         if runtime_update:
             runtime_context = getattr(self, "_runtime_context_state", None)
             if not isinstance(runtime_context, dict):
                 runtime_context = {}
                 self._runtime_context_state = runtime_context
             runtime_context.update(runtime_update)
-        if getattr(self, "_graph_running", False):
-            pending_by_thread = getattr(self, "_pending_context_state", None)
-            if not isinstance(pending_by_thread, dict):
-                pending_by_thread = {}
-                self._pending_context_state = pending_by_thread
-            pending = pending_by_thread.get(self.thread_id)
-            if not isinstance(pending, dict):
-                pending = {}
-                pending_by_thread[self.thread_id] = pending
-            pending.update(update)
-            return
         self.graph.update_state(self._graph_config(), update)
 
     def _clear_work_plan_overlay(self) -> None:

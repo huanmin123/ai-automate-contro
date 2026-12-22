@@ -1,5 +1,6 @@
 """Work-plan display overlay and deferred context-state checkpoint writes."""
 import json
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -90,6 +91,7 @@ class WorkPlanDisplay(WorkPlanFixture):
         goal = {"objective": "目标甲", "acceptance": ["完成"]}
         shots = self.snapshots_at_command((progress.UPDATE, dict(progress.PLAN, goal=goal)))
         state_goal = shots[0]["state"].get("goal")
+        self.assertIsNotNone(state_goal)
         self.assertEqual(state_goal.get("objective"), "目标甲")
         self.assertEqual(state_goal.get("status"), "active")
         self.assertEqual(shots[0]["context"].get("work_plan_goal"), state_goal)
@@ -369,6 +371,64 @@ class VerifyFlush(unittest.TestCase):
         values = self.agent.graph.get_state(self.agent._graph_config()).values
         self.assertIsNone(values.get("latest_plan_quality_review_ok"))
         self.assertFalse(getattr(self.agent, "_pending_context_state", {}).get("offline"))
+
+
+class InterleavingMissDict(dict):
+    """Force two concurrent lookups to both miss when the dict is not locked."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+        self.guard = threading.Lock()
+        self.second_entered = threading.Event()
+
+    def get(self, key, default=None):
+        with self.guard:
+            self.calls += 1
+            call = self.calls
+        if call == 1:
+            self.second_entered.wait(0.5)
+            return default
+        if call == 2:
+            self.second_entered.set()
+            return default if key not in self else super().get(key, default)
+        return super().get(key, default)
+
+
+class ContextWrites(unittest.TestCase):
+    def test_concurrent_tool_updates_both_retained(self):
+        from ai_automate_contro.ai.terminal import AITerminal
+
+        agent = object.__new__(AITerminal)
+        agent.thread_id = "t"
+        agent._graph_running = True
+        agent._pending_context_state = InterleavingMissDict()
+        agent._ensure_turn_lock()
+        errors = []
+        barrier = threading.Barrier(2)
+
+        def update(key):
+            barrier.wait()
+            try:
+                agent._update_context_state({key: "v"})
+            except BaseException as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=update, args=(key,)) for key in ("latest_plan_quality_review_ok", "latest_plan_quality_review_signature")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(agent._pending_context_state["t"], {
+            "latest_plan_quality_review_ok": "v",
+            "latest_plan_quality_review_signature": "v",
+        })
+        self.assertEqual(agent._runtime_context_state, {
+            "latest_plan_quality_review_ok": "v",
+            "latest_plan_quality_review_signature": "v",
+        })
 
 
 if __name__ == "__main__":
