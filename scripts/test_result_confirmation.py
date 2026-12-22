@@ -186,6 +186,19 @@ class ResultConfirmation(unittest.TestCase):
         self.assertIn("不匹配期望", result["error"])
         self.assertIn("已提交:ORD-2", self.failure_html(result))
 
+    def test_different_from_text_equals_keeps_baseline(self):
+        name = "different-from-text-equals"
+        entry = self.plan(name, RESIDUAL_PAGE, self.baseline_steps(name, extract_text("base"))
+                          + [fill("ORD-2"), click(),
+                             wait(type="text", selector="#status", text="已提交:ORD-1", mode="equals",
+                                  different_from="{{base}}", timeout_ms=2000)])
+        result, events, run = self.execute(entry, failed=True)
+        messages = [event["message"] for event in events]
+        self.assertIn("step 7 finished", messages, messages)
+        self.assertNotIn("step 8 finished", messages, messages)
+        self.assertIn("different_from", result["error"])
+        self.assertIn("仍等于基线", result["error"])
+
     def test_different_from_passes_after_change(self):
         name = "different-from-updated"
         entry = self.plan(name, UPDATING_PAGE, self.baseline_steps(name, extract_text("base"))

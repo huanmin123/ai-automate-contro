@@ -35,6 +35,22 @@ FORM = """<meta charset="utf-8">
 <input aria-label="姓名拼音">
 """
 
+DUPLICATE_RECORD_HTML = """<meta charset="utf-8">
+<button onclick="document.querySelector('#log').textContent += 'first;'">提交</button>
+<button onclick="document.querySelector('#log').textContent += 'second;'">提交</button>
+<p id="log"></p>
+"""
+
+SHIFT_RECORD_HTML = """<meta charset="utf-8">
+<button id="inject" onclick="
+  const hidden = document.createElement('button');
+  hidden.style.display = 'none';
+  hidden.textContent = '隐藏';
+  document.getElementById('box').prepend(hidden);">注入</button>
+<div id="box"><button onclick="document.querySelector('#log').textContent = 'clicked'">乙</button></div>
+<p id="log"></p>
+"""
+
 
 class AgentBrowser(unittest.TestCase):
     def setUp(self):
@@ -313,6 +329,40 @@ class AgentBrowser(unittest.TestCase):
             ])
             self.assertEqual(failed["completed"], 1)
             await self.call("observe", "closed", status="failed")
+            await self.cannot_save()
+
+    def test_same_name_buttons_click_observed_target(self):
+        self.page.write_text(DUPLICATE_RECORD_HTML, encoding="utf-8")
+        asyncio.run(self.same_name_buttons())
+
+    async def same_name_buttons(self):
+        async with self.server():
+            await self.call("open", "open")
+            elements = (await self.call("observe", "seen"))["elements"]
+            buttons = [item for item in elements if item["tag"] == "button" and item.get("text") == "提交"]
+            self.assertEqual(len(buttons), 2, elements)
+            self.assertNotEqual(buttons[0]["ref"], buttons[1]["ref"])
+            await self.call("interact", "click", op="click", ref=buttons[1]["ref"])
+            refs = await self.observe("after")
+            value = await self.call("extract", "log", ref=refs["log"], kind="text")
+            self.assertEqual(value["value"], "second;")
+
+    def test_hidden_sibling_shift_invalidates_observed_target(self):
+        self.page.write_text(SHIFT_RECORD_HTML, encoding="utf-8")
+        asyncio.run(self.hidden_sibling_shift())
+
+    async def hidden_sibling_shift(self):
+        async with self.server():
+            await self.call("open", "open")
+            elements = (await self.call("observe", "seen"))["elements"]
+            inject = next(item for item in elements if item.get("id") == "inject")
+            target = next(item for item in elements if item["tag"] == "button" and item.get("text") == "乙")
+            failed = await self.call("batch", "shift", status="failed", actions=[
+                dict(op="click", ref=inject["ref"]),
+                dict(op="click", ref=target["ref"]),
+            ])
+            self.assertEqual(failed["completed"], 1)
+            self.assertIn("目标不唯一、不可见或已变化", failed["error"])
             await self.cannot_save()
 
     def test_interaction_revokes_verification(self):

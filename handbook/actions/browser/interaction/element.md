@@ -17,7 +17,8 @@
 
 - 优先使用语义 locator：`role + name`、`label`、`placeholder`、`test_id`、稳定业务属性或短 CSS selector。真实页面里按钮、输入框、菜单项优先找可读名称，不优先写长 CSS、XPath、`nth-child` 或页面坐标。
 - 页面结构不稳定时先用 `inspect_web_page`、`extract type=aria_snapshot`、`extract type=frames` 或 headed 探索确认 locator。最终 plan 不能只凭用户描述猜 selector。
-- 多个元素命中时，先缩小 locator、补充容器 selector、补充 `role/name` 或进入正确 iframe；`index` 只适合同类列表有稳定排序的场景，不适合作为长期兜底。
+- 多个元素命中时，先缩小 locator、补充容器 selector、补充 `role/name` 或进入正确 iframe。不写 `index` 时，元素操作会按 Playwright 的 strict 规则直接报错（`strict mode violation`），不会默认取第一个。`index` 只适合同类列表有稳定排序的场景，不适合作为长期兜底。
+- `nth-child` / `nth-of-type` 和位置类定位会把隐藏兄弟节点也算进去，页面结构变动后可能选到别的元素；结构不稳定时优先用属性、语义 locator 或容器限定。
 - 输入框优先使用 `type=fill`，下拉框优先使用 `type=select`，上传文件优先使用 `type=set_files`。只有需要模拟逐字输入、组合键、滚动、拖拽或页面级鼠标时才用 [input](./input.md)。
 - 先完成解锁控件的前置操作。例如先勾选同意条款，再点提交。页面若需用户操作才解除禁用，单纯等待会超时。
 - 默认情况下，`click` 会自动等待目标可见、稳定、可接收事件且已启用（`enabled`）。`fill` 会自动等待目标可见、已启用且可编辑（`editable`）。只读输入框即使可见也无法填入。不要把 `enabled` 或 `editable` 写进 `wait` 的 `selector` 或 `element_state` 类型的 `state`。
@@ -54,7 +55,7 @@
 - `frame_url`: 通过完整 frame URL 定位
 - `frame_url_contains`: 通过 URL 片段定位
 - `frame_index`: 通过 `page.frames` 顺序定位，从 `0` 开始
-- `index`: 当选择器匹配多个元素时选择第几个，从 `0` 开始
+- `index`: 当选择器匹配多个元素时选择第几个，从 `0` 开始；不写时多命中会按 strict 规则报错
 - `delay_ms`: 整数，默认不设置。`type` 表示逐字输入间隔（默认 `50`）；`click`、`dblclick`、`right_click` 表示连续点击之间的间隔
 - `force`: 布尔，默认 `false`，跳过可操作性检查强制执行，适用 `click`、`dblclick`、`right_click`、`hover`、`tap`、`drag_to`
 - `trial`: 布尔，默认 `false`，只做元素可操作性检查，不产生实际点击、悬停或拖拽，适用 `click`、`dblclick`、`right_click`、`hover`、`tap`、`drag_to`
