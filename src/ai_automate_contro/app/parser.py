@@ -74,7 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="不带子命令时启动 Textual AI 客户端。check/ask 用于诊断或脚本化请求，recovery 用于本地核实运行。",
     )
     ai_parser.add_argument("--service", default="default", help="配置中的 AI 服务名称。")
-    ai_parser.add_argument("--thread", default="", help="持久化 AI 会话线程 id；省略时恢复最近活动会话。")
+    ai_parser.add_argument("--thread", default="default", help="持久化 AI 会话线程 id。")
     ai_subparsers = ai_parser.add_subparsers(dest="ai_command")
     recovery = ai_subparsers.add_parser("recovery", help="查看或核实中断的运行，输出 JSON。")
     parser.recovery_parser = recovery

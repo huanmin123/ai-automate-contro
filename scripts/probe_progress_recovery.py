@@ -55,9 +55,30 @@ def verify_goal(before, after):
                     for i, value in enumerate(first["evidence"]) if value), "lost active goal")
 
 
+PLAN_HEADING = "当前可见工作计划（用户可见，不是隐藏推理）："
+
+
+def visible_plan_lines(system, items):
+    """Compare the plan segment the model sees against the items the graph was given.
+
+    The segment is rendered from request.state, not from the checkpoint, so it is the one
+    in-graph evidence that an update was absorbed. Item lines are the ones starting with
+    "- ["; summary and goal lines are not counted. Titles may contain " - ", so each line
+    must equal "- [status] title" or continue with " - note" rather than be split.
+    """
+    require(isinstance(system, str) and system.count(PLAN_HEADING) == 1, "plan segment missing")
+    segment = system.split(PLAN_HEADING)[1]
+    lines = [line for line in segment.split("\n") if line.startswith("- [")]
+    require(len(lines) == len(items) > 0, "plan item count mismatch")
+    for line, item in zip(lines, items, strict=True):
+        expected = f"- [{item['status']}] {item['title']}"
+        require(line == expected or line.startswith(expected + " - "), "plan item mismatch")
+
+
 class Transport(controls.Transport):
     injection = None
     injecting = False
+    submitted = None  # work_plan_items / work_plan_goal of the last update_work_plan Command
 
     def guarded(self, client, request, **kwargs):
         if self.injection is None and self.trial.inspected:
@@ -101,8 +122,9 @@ class Transport(controls.Transport):
             verify_request(self.injection["before"], body)
             save(self.trial.root, "regenerate", body)
         elif n == 1:
-            proof = dict(request=body, count=len(self.trial.trace),
-                         state=self.browser_turn.terminal._work_plan_state())
+            # The graph's own view is not readable here: the checkpoint may lag one step behind
+            # the update just applied. Take what production submitted instead (see run()).
+            proof = dict(request=body, count=len(self.trial.trace), state=self.submitted)
             save(self.trial.root, "resumed", proof)
             verify_progress(self.trial.root)
 
@@ -140,6 +162,8 @@ def verify_progress(root):
     call, = assistant["tool_calls"]
     args = json.loads(reply["arguments"]["0"], object_pairs_hook=metrics._unique)
     previous_ids = {c["id"] for m in retry["messages"] for c in m.get("tool_calls", [])}
+    submitted = resumed["state"]
+    require(isinstance(submitted, dict) and set(submitted) == {"items", "goal"}, "no submitted plan")
     require(reply["names"] == [UPDATE] and reply["done"] is True and reply["finish"] == "tool_calls"
             and reply["id"].strip() and reply["id"] not in previous_ids | {FAULT_ID}
             and assistant["role"] == "assistant" and receipt["role"] == "tool"
@@ -149,9 +173,10 @@ def verify_progress(root):
             and tool["args"] == UpdateWorkPlanArgs.model_validate(args).model_dump()
             and tool["result"]["ok"] is True
             and json.loads(receipt["content"], object_pairs_hook=metrics._unique) == tool["result"]
-            and all(resumed["state"][k] == tool["result"][k] for k in ("items", "goal")),
+            and all(submitted[k] == tool["result"][k] for k in ("items", "goal")),
             "unpaired progress")
-    verify_goal(cut["state"], resumed["state"])
+    verify_goal(cut["state"], submitted)
+    visible_plan_lines(request["messages"][0]["content"], submitted["items"])
     return n
 
 
@@ -161,10 +186,19 @@ def run(root, case, key, *, sender=None):
     def record(agent, request, handler):
         if blind.base.current_turn.get().progress_regenerated and not (root / "progress-dispatch.json").exists():
             save(root, "progress-dispatch", request.tool_call)
-        return original(agent, request, handler)
+        result = original(agent, request, handler)
+        update = getattr(result, "update", None)
+        if isinstance(update, dict) and "work_plan_items" in update and "work_plan_goal" in update:
+            # What production derived from the receipt and handed to the graph. Only the one
+            # path that returns a Command reaches here; rejects return a ToolMessage and leave None.
+            Transport.submitted = dict(items=update["work_plan_items"], goal=update["work_plan_goal"])
+        else:
+            Transport.submitted = None
+        return result
 
     with patch.object(controls, "Transport", Transport), \
-            patch.object(blind.terminal.AITerminal, "_call_work_plan_tool", record):
+            patch.object(blind.terminal.AITerminal, "_call_work_plan_tool", record), \
+            patch.object(Transport, "submitted", None):
         delivered = controls.run(root, case, key, sender=sender)
     require(verify_progress(root) == controls.delivered(root, case), "inspection moved")
     save(root, "recovery-result", dict(regenerated=True, delivered=delivered))
