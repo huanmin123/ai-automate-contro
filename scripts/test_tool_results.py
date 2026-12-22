@@ -99,7 +99,10 @@ class ToolResultsTests(unittest.TestCase):
         retained = {"ok": True, "status": "failed", "is_failure": True,
                     "error": "原始错误\n包含细节", "failed_step": {"step": 4},
                     "failure_screenshots": ["output/现场.png"], "output_dir": "output"}
-        tails = {"log_tail": ROWS, "events_tail": [{"error": "失败"}], "report": "详情"}
+        tails = {"log_tail": ROWS, "events_tail": [{"error": "失败"}], "report": "详情",
+                 "variable_snapshots": [{"path": "output/run/failure-variables/step-004-wait.json",
+                                         "step": 4, "action": "wait", "step_name": "",
+                                         "variables": {"order": "ORD-1"}}]}
         analysis = retained | tails
         for name, payload, prefix in (
             ("analyze_latest_run_failure", analysis, ""),
@@ -109,6 +112,12 @@ class ToolResultsTests(unittest.TestCase):
             marker = folded.pop("_folded")
             self.assertCountEqual(marker["omitted"], [prefix + key for key in tails])
             self.assertEqual(folded["analysis"] if prefix else folded, retained)
+            offset, parts = 0, []
+            while offset is not None:
+                page = self.read(marker["arguments"]["result_id"], offset=offset)
+                parts.append(page["text"])
+                offset = page["next_offset"]
+            self.assertEqual(json.loads("".join(parts)), payload)
 
     def test_unicode_pagination_and_exact_end(self):
         result_id = self.archive()

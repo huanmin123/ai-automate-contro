@@ -358,6 +358,20 @@ class DiagnosisTests(unittest.TestCase):
             self.tool("analyze_latest_run_failure", plan_path=str(self.plan))
         self.assertIn(str(snapshot.resolve()), str(caught.exception))
 
+    def test_unmatched_error_keeps_generic_hint(self):
+        self.error = "变量未定义：missing"
+        self.fixture()
+        analysis = self.tool("analyze_latest_run_failure", plan_path=str(self.plan))
+        hints = analysis["hints"]
+        self.assertTrue(any("No specific heuristic matched" in hint for hint in hints), hints)
+        self.assertFalse(any("variable_snapshots" in hint for hint in hints), hints)
+        write(self.run / "failure-variables/step-3-wait.json",
+              dict(step=3, action="wait", step_name="", variables={"missing": None}))
+        analysis = self.tool("analyze_latest_run_failure", plan_path=str(self.plan))
+        hints = analysis["hints"]
+        self.assertTrue(any("variable_snapshots" in hint for hint in hints), hints)
+        self.assertTrue(any("No specific heuristic matched" in hint for hint in hints), hints)
+
 
 if __name__ == "__main__":
     unittest.main()

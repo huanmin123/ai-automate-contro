@@ -86,7 +86,7 @@ def _omit_fields(name: str, payload: dict) -> list[str]:
         analysis = payload.get("analysis") if nested else payload
         if isinstance(analysis, dict) and analysis.get("ok") is True:
             omitted = []
-            for key in ("log_tail", "events_tail", "report"):
+            for key in ("log_tail", "events_tail", "report", "variable_snapshots"):
                 if key in analysis:
                     del analysis[key]
                     omitted.append(("analysis." if nested else "") + key)

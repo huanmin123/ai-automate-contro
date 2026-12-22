@@ -250,13 +250,15 @@ class ResultConfirmation(unittest.TestCase):
                 self.assertNotIn("different_from", result["error"])
 
     def test_different_from_strips_text_baseline(self):
-        name = "different-from-padded"
-        entry = self.plan(name, RESIDUAL_PAGE, open_steps(self.page_uri(name)) + [fill("ORD-1"), click(),
-                          wait(type="text", selector="#status", text="已提交", mode="contains",
-                               different_from="{{base}}", timeout_ms=2000)],
-                          base="  已提交:ORD-1  ")
-        result, events, run = self.execute(entry, failed=True)
-        self.assertIn("基线", result["error"])
+        for name, mode, text in (("different-from-padded", "contains", "已提交"),
+                                 ("different-from-padded-equals", "equals", "已提交:ORD-1")):
+            with self.subTest(mode=mode):
+                entry = self.plan(name, RESIDUAL_PAGE, open_steps(self.page_uri(name)) + [fill("ORD-1"), click(),
+                                  wait(type="text", selector="#status", text=text, mode=mode,
+                                       different_from="{{base}}", timeout_ms=2000)],
+                                  base="  已提交:ORD-1  ")
+                result, events, run = self.execute(entry, failed=True)
+                self.assertIn("基线", result["error"])
 
     def test_different_from_count_still_requires_expected(self):
         name = "different-from-count-and"

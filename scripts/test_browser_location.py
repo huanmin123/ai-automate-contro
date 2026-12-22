@@ -78,6 +78,21 @@ function hit(name) {
 </body></html>"""
 
 
+# 第一个 .dup 隐藏、第二个可见；if 条件的 selector_visible 不写 index 时只看第一个。
+CONDITION_PAGE = """<!doctype html><html><body>
+<div id="box">
+  <button class="dup" style="display:none">隐藏</button>
+  <button class="dup" onclick="mark()">可见</button>
+</div>
+<div id="log"></div>
+<script>
+function mark() {
+  document.getElementById('log').textContent = 'else';
+}
+</script>
+</body></html>"""
+
+
 def open_steps(uri):
     return [dict(action="open_browser", name="main", headed=False, use_profile=False),
             dict(action="navigate", type="goto", browser="main", url=uri)]
@@ -154,6 +169,30 @@ class BrowserLocation(unittest.TestCase):
         name = "location-nth-shift"
         entry = self.plan(name, SHIFT_PAGE, [click("#inject"), click("#box button:nth-of-type(2)"),
                                              assert_text("#log", "甲")])
+        result = self.execute(entry, failed=False)
+        self.assertEqual(result["failure_variables"], [])
+
+    def test_condition_selector_visible_uses_first_match(self):
+        # 现状：if 条件的 selector_visible 不写 index 时只检查第一个匹配元素，首个隐藏即为假。
+        name = "location-condition-first"
+        branch = {
+            "action": "if",
+            "condition": {"type": "selector_visible", "browser": "main", "selector": ".dup"},
+            "else": [click(".dup", index=1)],
+        }
+        entry = self.plan(name, CONDITION_PAGE, [branch, assert_text("#log", "else")])
+        result = self.execute(entry, failed=False)
+        self.assertEqual(result["failure_variables"], [])
+
+    def test_condition_selector_visible_with_index(self):
+        # 现状：if 条件的 selector_visible 写 index 时检查指定下标的元素。
+        name = "location-condition-index"
+        branch = {
+            "action": "if",
+            "condition": {"type": "selector_visible", "browser": "main", "selector": ".dup", "index": 1},
+            "then": [click(".dup", index=1)],
+        }
+        entry = self.plan(name, CONDITION_PAGE, [branch, assert_text("#log", "else")])
         result = self.execute(entry, failed=False)
         self.assertEqual(result["failure_variables"], [])
 

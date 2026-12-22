@@ -51,6 +51,12 @@ SHIFT_RECORD_HTML = """<meta charset="utf-8">
 <p id="log"></p>
 """
 
+HIDE_RECORD_HTML = """<meta charset="utf-8">
+<button id="hide" onclick="document.querySelector('#target').style.display = 'none'">隐藏</button>
+<button id="target" onclick="document.querySelector('#log').textContent = 'clicked'">目标</button>
+<p id="log"></p>
+"""
+
 
 class AgentBrowser(unittest.TestCase):
     def setUp(self):
@@ -359,6 +365,24 @@ class AgentBrowser(unittest.TestCase):
             target = next(item for item in elements if item["tag"] == "button" and item.get("text") == "乙")
             failed = await self.call("batch", "shift", status="failed", actions=[
                 dict(op="click", ref=inject["ref"]),
+                dict(op="click", ref=target["ref"]),
+            ])
+            self.assertEqual(failed["completed"], 1)
+            self.assertIn("目标不唯一、不可见或已变化", failed["error"])
+            await self.cannot_save()
+
+    def test_hidden_target_rejected_after_observe(self):
+        self.page.write_text(HIDE_RECORD_HTML, encoding="utf-8")
+        asyncio.run(self.hidden_target())
+
+    async def hidden_target(self):
+        async with self.server():
+            await self.call("open", "open")
+            elements = (await self.call("observe", "seen"))["elements"]
+            hide = next(item for item in elements if item.get("id") == "hide")
+            target = next(item for item in elements if item.get("id") == "target")
+            failed = await self.call("batch", "hide", status="failed", actions=[
+                dict(op="click", ref=hide["ref"]),
                 dict(op="click", ref=target["ref"]),
             ])
             self.assertEqual(failed["completed"], 1)

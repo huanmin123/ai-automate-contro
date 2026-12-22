@@ -607,6 +607,7 @@ def build_failure_hints(
         ]
     )
     hints: list[str] = []
+    heuristics: list[str] = []
     desktop_diagnostics = desktop_diagnostics or []
     if desktop_diagnostics:
         hints.append(
@@ -617,17 +618,17 @@ def build_failure_hints(
             "Failure-time variable snapshots are available; compare variable_snapshots with the failed step inputs and expected values."
         )
     if "desktop" in text and ("window" in text or "窗口" in text):
-        hints.append("Desktop window query may be wrong; compare failed Window Query with diagnostics.window.near_matches.")
+        heuristics.append("Desktop window query may be wrong; compare failed Window Query with diagnostics.window.near_matches.")
     if "desktop" in text and ("element" in text or "控件" in text):
-        hints.append("Desktop element locator may be wrong; compare failed Element Locator with diagnostics.element.near_matches and selector_hints.")
+        heuristics.append("Desktop element locator may be wrong; compare failed Element Locator with diagnostics.element.near_matches and selector_hints.")
     if "timeout" in text or "selector" in text:
-        hints.append("Likely selector or wait timing issue; inspect failed selector, page state, failure HTML DOM, and configured screenshot if available.")
+        heuristics.append("Likely selector or wait timing issue; inspect failed selector, page state, failure HTML DOM, and configured screenshot if available.")
     if "manual confirmation" in text:
-        hints.append("Manual confirmation stopped or was not accepted; confirm whether user intervention should continue or abort.")
+        heuristics.append("Manual confirmation stopped or was not accepted; confirm whether user intervention should continue or abort.")
     if "schema validation" in text or "json" in text and "ai" in text:
-        hints.append("AI response/schema mismatch is possible; inspect output/ai artifact raw response and parsed result.")
+        heuristics.append("AI response/schema mismatch is possible; inspect output/ai artifact raw response and parsed result.")
     if "runtime output" in text or "output paths" in text:
-        hints.append("Output path constraint failed; ensure action paths are relative to output/ and do not start with output/resources/docs.")
-    if not hints:
-        hints.append("No specific heuristic matched; inspect recent_errors, log_tail, and the failed step in plan.json.")
-    return hints
+        heuristics.append("Output path constraint failed; ensure action paths are relative to output/ and do not start with output/resources/docs.")
+    if not heuristics:
+        heuristics.append("No specific heuristic matched; inspect recent_errors, log_tail, and the failed step in plan.json.")
+    return hints + heuristics
